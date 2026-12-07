@@ -5,6 +5,7 @@ const aiRoutes = require('./aiRoutes');
 router.use('/auth',       require('./authRoutes'));
 router.use('/categories', require('./categoryRoutes'));
 router.use('/services',   require('./serviceRoutes'));
+router.use('/home',       require('./homePageRoutes'));
 router.use('/products',   require('./productRoutes'));
 router.use('/health',     require('./healthRoutes'));
 router.use('/bookings',   require('./bookingRoutes'));
