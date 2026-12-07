@@ -22,6 +22,7 @@ router.use('/job-registration', require('./jobRegistrationRoutes'));
 
 // ── Phase 4: Marketplace ─────────────────────────────────────────────────────
 router.use('/cart',         require('./cartRoutes'));
+router.use('/service-cart', require('./serviceCartRoutes'));
 router.use('/orders',       require('./orderRoutes'));
 router.use('/payments',     require('./paymentRoutes'));
 router.use('/reviews',      require('./reviewRoutes'));

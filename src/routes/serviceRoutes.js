@@ -22,6 +22,11 @@ const {
 const { protect, authorize, optionalAuth } = require('../middleware/auth');
 const { validate } = require('../middleware/validate');
 const { readLimiter } = require('../middleware/rateLimiter');
+const {
+  getServiceContentAdmin,
+  saveServiceContentDraft,
+  publishServiceContent,
+} = require('../controllers/serviceContentController');
 
 // ---- Validation Rules ----
 
@@ -89,6 +94,24 @@ router.put(
   protect,
   authorize('admin', 'superadmin'),
   updateServiceAsAdmin
+);
+router.get(
+  '/admin/:id/content',
+  protect,
+  authorize('admin', 'superadmin'),
+  getServiceContentAdmin
+);
+router.put(
+  '/admin/:id/content',
+  protect,
+  authorize('admin', 'superadmin'),
+  saveServiceContentDraft
+);
+router.post(
+  '/admin/:id/content/publish',
+  protect,
+  authorize('admin', 'superadmin'),
+  publishServiceContent
 );
 
 // ---- Public (single) — :id param comes AFTER specific paths ----

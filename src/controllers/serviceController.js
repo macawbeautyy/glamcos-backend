@@ -1,5 +1,6 @@
 const Service = require('../models/Service');
 const Category = require('../models/Category');
+const ServiceContent = require('../models/ServiceContent');
 const ApiError = require('../utils/ApiError');
 const ApiResponse = require('../utils/ApiResponse');
 const asyncHandler = require('../utils/asyncHandler');
@@ -15,7 +16,12 @@ const getServices = asyncHandler(async (req, res) => {
   const sort = parseSort(req.query.sort, '-createdAt');
 
   // Build filter
-  const filter = { status: 'active', isActive: true };
+  const filter = {
+    status: 'active',
+    isActive: true,
+    isAvailable: { $ne: false },
+    isPublished: { $ne: false },
+  };
 
   if (req.query.category)    filter.category    = req.query.category;
   if (req.query.provider)    filter.provider    = req.query.provider;
@@ -110,7 +116,12 @@ const getService = asyncHandler(async (req, res) => {
   }
 
   // Non-active services visible only to owner or admin
-  if (service.status !== 'active') {
+  if (
+    service.status !== 'active' ||
+    service.isActive === false ||
+    service.isAvailable === false ||
+    service.isPublished === false
+  ) {
     const isOwner = req.user && req.user.id === service.provider._id.toString();
     const isAdmin = req.user && ['admin', 'superadmin'].includes(req.user.role);
     if (!isOwner && !isAdmin) {
@@ -118,8 +129,17 @@ const getService = asyncHandler(async (req, res) => {
     }
   }
 
+  const content = await ServiceContent.findOne({ service: service._id })
+    .select('publishedSections publishedQuickDetailEnabled')
+    .lean();
+  const serviceData = service.toObject({ virtuals: true });
+  serviceData.detailSections = (content?.publishedSections || [])
+    .filter((section) => section.enabled !== false)
+    .sort((a, b) => a.order - b.order);
+  serviceData.quickDetailEnabled = content?.publishedQuickDetailEnabled ?? service.quickDetailEnabled;
+
   return ApiResponse.success(res, {
-    data: service,
+    data: serviceData,
     message: 'Service fetched successfully',
   });
 });

@@ -69,6 +69,30 @@ const ServiceSchema = new mongoose.Schema(
       required: [true, 'Duration is required'],
       min: [5, 'Duration must be at least 5 minutes'],
     },
+    genderEligibility: {
+      type: String,
+      enum: ['both', 'women', 'men'],
+      default: 'both',
+      index: true,
+    },
+    availableCities: {
+      type: [{ type: String, trim: true, maxlength: 80 }],
+      default: [],
+    },
+    isAvailable: {
+      type: Boolean,
+      default: true,
+      index: true,
+    },
+    isPublished: {
+      type: Boolean,
+      default: true,
+      index: true,
+    },
+    quickDetailEnabled: {
+      type: Boolean,
+      default: true,
+    },
     images: {
       type: [String],
       default: [],
