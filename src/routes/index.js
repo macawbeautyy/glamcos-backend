@@ -14,6 +14,7 @@ router.use('/banners',    require('./bannerRoutes'));
 
 // ── Phase 2 routes ──────────────────────────────────────────────────────────
 router.use('/providers',  require('./providerRoutes'));
+router.use('/service-areas', require('./serviceAreaRoutes'));
 router.use('/loyalty',    require('./loyaltyRoutes'));
 
 // ── Phase 3 routes ──────────────────────────────────────────────────────────

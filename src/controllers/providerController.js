@@ -20,6 +20,7 @@
 const Provider  = require('../models/Provider');
 const Booking   = require('../models/Booking');
 const User      = require('../models/User');
+const ServiceArea = require('../models/ServiceArea');
 const ApiError  = require('../utils/ApiError');
 const ApiResponse = require('../utils/ApiResponse');
 const asyncHandler = require('../utils/asyncHandler');
@@ -557,6 +558,30 @@ const updateProviderLocation = asyncHandler(async (req, res) => {
   return ApiResponse.success(res, { data: { location: provider.location }, message: 'Location updated' });
 });
 
+const assignProviderServiceAreas = asyncHandler(async (req, res) => {
+  const requestedIds = req.body?.serviceAreaIds;
+  if (!Array.isArray(requestedIds) || requestedIds.length > 100 ||
+      requestedIds.some((id) => !/^[a-f\d]{24}$/i.test(String(id)))) {
+    throw ApiError.badRequest('serviceAreaIds must be an array of valid service-area IDs.');
+  }
+  const serviceAreaIds = [...new Set(requestedIds.map((id) => String(id)))];
+  const areas = await ServiceArea.find({ _id: { $in: serviceAreaIds }, isActive: true })
+    .select('_id').lean();
+  if (areas.length !== serviceAreaIds.length) {
+    throw ApiError.badRequest('All assigned service areas must exist and be active.');
+  }
+
+  const provider = await Provider.findById(req.params.id);
+  if (!provider) throw ApiError.notFound('Provider not found');
+  provider.serviceAreas = serviceAreaIds;
+  await provider.save();
+  await provider.populate('serviceAreas', 'name isActive');
+  return ApiResponse.success(res, {
+    data: provider,
+    message: 'Provider service areas updated',
+  });
+});
+
 module.exports = {
   applyAsProvider,
   submitKYC,
@@ -575,6 +600,7 @@ module.exports = {
   acknowledgeProviderWelcome,
   getProviderReviews,
   updateServicesOffered,
+  assignProviderServiceAreas,
   uploadPortfolioImage,
   deletePortfolioImage,
 };

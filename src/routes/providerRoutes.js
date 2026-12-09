@@ -19,6 +19,7 @@ const {
   acknowledgeProviderWelcome,
   getProviderReviews,
   updateServicesOffered,
+  assignProviderServiceAreas,
   uploadPortfolioImage,
   deletePortfolioImage,
 } = require('../controllers/providerController');
@@ -65,5 +66,6 @@ router.get('/admin/all',           protect, authorize('admin', 'superadmin'), ge
 // Approve / Reject
 router.put('/admin/:id/approve',   protect, authorize('admin', 'superadmin'), approveProvider);
 router.put('/admin/:id/reject',    protect, authorize('admin', 'superadmin'), rejectProvider);
+router.put('/admin/:id/service-areas', protect, authorize('admin', 'superadmin'), assignProviderServiceAreas);
 
 module.exports = router;

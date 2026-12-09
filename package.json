@@ -8,7 +8,7 @@
     "dev": "nodemon server.js",
     "seed": "node src/utils/seeder.js",
     "lint": "eslint src/ --ext .js",
-    "test": "jest --coverage --forceExit"
+    "test": "node --test"
   },
   "keywords": [
     "marketplace",
