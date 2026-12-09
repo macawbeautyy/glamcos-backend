@@ -21,6 +21,7 @@ const createCategoryValidation = validate([
   { field: 'name', type: 'string', required: true, min: 2, max: 80, label: 'Category name' },
   { field: 'description', type: 'string', required: false, max: 500 },
   { field: 'type', type: 'enum', required: false, values: ['service', 'product', 'both'] },
+  { field: 'gender', type: 'enum', required: false, values: ['women', 'men', 'both'] },
   { field: 'parent', type: 'mongoId', required: false, label: 'Parent category' },
 ]);
 
@@ -28,6 +29,7 @@ const updateCategoryValidation = validate([
   { field: 'name', type: 'string', required: false, min: 2, max: 80, label: 'Category name' },
   { field: 'description', type: 'string', required: false, max: 500 },
   { field: 'type', type: 'enum', required: false, values: ['service', 'product', 'both'] },
+  { field: 'gender', type: 'enum', required: false, values: ['women', 'men', 'both'] },
   { field: 'parent', type: 'mongoId', required: false, label: 'Parent category' },
 ]);
 

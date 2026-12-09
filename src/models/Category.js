@@ -37,6 +37,13 @@ const CategorySchema = new mongoose.Schema(
       default: 'both',
     },
 
+    gender: {
+      type: String,
+      enum: ['women', 'men', 'both'],
+      default: 'both',
+      index: true,
+    },
+
     // Hierarchical categories (optional parent)
     parent: {
       type: mongoose.Schema.Types.ObjectId,

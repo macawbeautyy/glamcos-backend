@@ -104,7 +104,7 @@ const getCategory = asyncHandler(async (req, res) => {
 const createCategory = asyncHandler(async (req, res) => {
   const {
     name, description, image, type, parent,
-    icon, sortOrder, isActive, isFeatured,
+    icon, sortOrder, isActive, isFeatured, gender,
   } = req.body;
 
   // Validate parent exists if provided
@@ -120,6 +120,7 @@ const createCategory = asyncHandler(async (req, res) => {
     description,
     image,
     type,
+    gender,
     parent: parent || null,
     icon,
     sortOrder,
@@ -142,7 +143,7 @@ const createCategory = asyncHandler(async (req, res) => {
 const updateCategory = asyncHandler(async (req, res) => {
   const allowedFields = [
     'name', 'description', 'image', 'type', 'parent',
-    'icon', 'sortOrder', 'isActive', 'isFeatured',
+    'icon', 'sortOrder', 'isActive', 'isFeatured', 'gender',
   ];
 
   const updates = {};
