@@ -6,6 +6,11 @@ const Provider     = require('../models/Provider');
 const { Notif }    = require('../services/notifications');
 const loyalty      = require('../services/loyalty');
 const logger       = require('../utils/logger');
+const {
+  findCoveringAreas,
+  isCoverageEnabled,
+  parseCoordinates,
+} = require('../services/serviceAreas');
 
 const ok      = (res, data, message = 'Success')  => ApiResponse.success(res, { data, message });
 const created = (res, data, message = 'Created')  => ApiResponse.created(res, { data, message });
@@ -18,16 +23,34 @@ exports.createBooking = asyncHandler(async (req, res) => {
   } = req.body;
   if (!service || !date || !time || !amount) throw new ApiError(400, 'service, date, time and amount are required');
 
+  const selectedServiceMode = serviceMode || 'salon';
+  let coverageAreas = [];
+  const coverageEnabled = selectedServiceMode === 'home' ? await isCoverageEnabled() : false;
+  let homeCoordinates;
+  if (coverageEnabled && selectedServiceMode === 'home') {
+    try {
+      homeCoordinates = parseCoordinates(userLat, userLng);
+    } catch (_) {
+      throw ApiError.badRequest('Pin your exact location on the map to check home-service availability.');
+    }
+    coverageAreas = await findCoveringAreas(homeCoordinates.latitude, homeCoordinates.longitude);
+    if (!coverageAreas.length) {
+      throw ApiError.badRequest('Home service is not available at this location.');
+    }
+  }
+
   const booking = await Booking.create({
     user: req.user._id, service, stylist: stylist || null, date, time, amount,
     address: homeAddress || address,
     homeAddress: homeAddress || undefined,
     notes,
-    serviceMode: serviceMode || 'salon',
+    serviceMode: selectedServiceMode,
     paymentMode: paymentMode || 'pay_at_salon',
-    userLocation: (userLat && userLng)
-      ? { type: 'Point', coordinates: [parseFloat(userLng), parseFloat(userLat)] }
-      : undefined,
+    userLocation: homeCoordinates
+      ? { type: 'Point', coordinates: [homeCoordinates.longitude, homeCoordinates.latitude] }
+      : ((userLat && userLng)
+        ? { type: 'Point', coordinates: [parseFloat(userLng), parseFloat(userLat)] }
+        : undefined),
   });
   await booking.populate([
     { path: 'service', select: 'name price image images duration category' },
@@ -41,12 +64,16 @@ exports.createBooking = asyncHandler(async (req, res) => {
   // ── Nearest-provider matching ───────────────────────────────────────────
   try {
     let providers;
+    const coverageFilter = coverageEnabled && selectedServiceMode === 'home'
+      ? { serviceAreas: { $in: coverageAreas.map((area) => area._id) } }
+      : {};
     if (userLat && userLng) {
       const lat = parseFloat(userLat), lng = parseFloat(userLng);
       // Try 5 km first, expand to 20 km if nobody nearby
       for (const radiusKm of [5, 20]) {
         providers = await Provider.find({
           isOnline: true, isAvailable: true, status: 'active',
+          ...coverageFilter,
           location: { $near: { $geometry: { type: 'Point', coordinates: [lng, lat] }, $maxDistance: radiusKm * 1000 } },
         }).select('user displayName').lean();
         if (providers.length > 0) {
@@ -55,7 +82,9 @@ exports.createBooking = asyncHandler(async (req, res) => {
         }
       }
     } else {
-      providers = await Provider.find({ isOnline: true, isAvailable: true, status: 'active' }).select('user').lean();
+      providers = await Provider.find({
+        isOnline: true, isAvailable: true, status: 'active', ...coverageFilter,
+      }).select('user').lean();
       logger.info(`[Booking] No GPS — notifying all ${providers.length} online providers`);
     }
 
@@ -116,6 +145,26 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
   const alreadyActive = await Booking.findOne({ provider: provider._id, status: { $in: activeStatuses } });
   if (alreadyActive) {
     throw new ApiError(409, 'You already have an active booking. Complete it before accepting a new one.');
+  }
+
+  const pendingBooking = await Booking.findById(req.params.id);
+  if (!pendingBooking || pendingBooking.status !== 'pending' ||
+      (pendingBooking.provider && pendingBooking.provider.toString() !== provider._id.toString())) {
+    throw new ApiError(404, 'Booking not found, already assigned, or not pending');
+  }
+  if (pendingBooking.serviceMode === 'home' && await isCoverageEnabled()) {
+    const coordinates = pendingBooking.userLocation?.coordinates;
+    if (!Array.isArray(coordinates) || coordinates.length !== 2 ||
+        !Number.isFinite(coordinates[0]) || !Number.isFinite(coordinates[1])) {
+      throw ApiError.badRequest('This home-service booking has no valid pinned location.');
+    }
+    const activeAreas = await findCoveringAreas(coordinates[1], coordinates[0]);
+    const assignedAreaIds = new Set((provider.serviceAreas || []).map((area) =>
+      String(area._id || area)
+    ));
+    if (!activeAreas.some((area) => assignedAreaIds.has(String(area._id)))) {
+      throw ApiError.forbidden('You are not assigned to an active service area covering this booking.');
+    }
   }
 
   const booking = await Booking.findOneAndUpdate(

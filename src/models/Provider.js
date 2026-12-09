@@ -20,6 +20,7 @@ const providerSchema = new mongoose.Schema(
     // ── Onboarding Step 2: Professional Details ────────────────────────────
     servicesOffered: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Service' }],
     categories:      [{ type: mongoose.Schema.Types.ObjectId, ref: 'Category' }],
+    serviceAreas:    [{ type: mongoose.Schema.Types.ObjectId, ref: 'ServiceArea' }],
     experience:      { type: Number, default: 0 }, // years
     certifications:  [{ name: String, issuedBy: String, year: Number }],
     portfolio:       [{ url: String, caption: String, uploadedAt: Date }], // up to 10
