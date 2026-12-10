@@ -281,16 +281,26 @@ exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
   if (!currentBooking) throw ApiError.notFound('Booking not found or not assigned to you');
 
   const isHomeVisit = currentBooking.serviceMode === 'home';
-  let expectedStatus;
-  if (status === 'in-progress') {
-    expectedStatus = currentBooking.status === 'accepted' ? 'accepted' : 'confirmed';
-  } else if (status === 'reached') {
-    if (!isHomeVisit) throw ApiError.badRequest('Only home-visit bookings can be marked as reached');
-    expectedStatus = 'in-progress';
-  } else {
-    expectedStatus = isHomeVisit ? 'reached' : 'in-progress';
+  if (status === 'reached' && !isHomeVisit) {
+    throw ApiError.badRequest('Only home-visit bookings can be marked as reached');
   }
-  if (currentBooking.status !== expectedStatus) {
+  if (
+    currentBooking.status === status ||
+    (status === 'in-progress' && currentBooking.status === 'in_progress')
+  ) {
+    return ok(res, currentBooking, 'Booking already marked as ' + status);
+  }
+
+  let expectedStatuses;
+  if (status === 'in-progress') {
+    expectedStatuses = [currentBooking.status === 'accepted' ? 'accepted' : 'confirmed'];
+  } else if (status === 'reached') {
+    // Verified arrival also recovers home bookings whose older client missed the start-state update.
+    expectedStatuses = ['confirmed', 'accepted', 'in-progress', 'in_progress'];
+  } else {
+    expectedStatuses = isHomeVisit ? ['reached'] : ['in-progress', 'in_progress'];
+  }
+  if (!expectedStatuses.includes(currentBooking.status)) {
     throw ApiError.conflict(`Cannot mark this booking as ${status} from its current status.`);
   }
 
@@ -311,8 +321,11 @@ exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
     }
   }
 
+  const expectedStatusFilter = expectedStatuses.length === 1
+    ? expectedStatuses[0]
+    : { $in: expectedStatuses };
   const booking = await Booking.findOneAndUpdate(
-    { _id: req.params.id, provider: provider._id, status: expectedStatus }, { status }, { new: true }
+    { _id: req.params.id, provider: provider._id, status: expectedStatusFilter }, { status }, { new: true }
   ).populate('user', 'firstName lastName phone').populate('service', 'name price');
   if (!booking) throw ApiError.conflict('Booking status changed. Refresh and try again.');
 

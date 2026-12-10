@@ -291,7 +291,8 @@ test('salon bookings progress from confirmed to in-progress to completed without
   patch(Booking, 'findOne', async () => booking, t);
   patch(Booking, 'findOneAndUpdate', (filter, update) => {
     updates.push({ filter, update });
-    if (filter.status !== booking.status) return query(null);
+    const acceptedStatuses = filter.status.$in || [filter.status];
+    if (!acceptedStatuses.includes(booking.status)) return query(null);
     Object.assign(booking, update);
     return query({ ...booking });
   }, t);
@@ -320,7 +321,7 @@ test('salon bookings progress from confirmed to in-progress to completed without
   assert.equal(completed.body.data.status, 'completed');
   assert.deepEqual(updates.map(({ filter, update }) => [filter.status, update.status]), [
     ['confirmed', 'in-progress'],
-    ['in-progress', 'completed'],
+    [{ $in: ['in-progress', 'in_progress'] }, 'completed'],
   ]);
 });
 
@@ -342,7 +343,8 @@ test('home visit arrival requires a nearby provider GPS fix before completion', 
   patch(Booking, 'findOne', async () => booking, t);
   patch(Booking, 'findOneAndUpdate', (filter, update) => {
     updates.push({ filter, update });
-    if (filter.status !== booking.status) return query(null);
+    const acceptedStatuses = filter.status.$in || [filter.status];
+    if (!acceptedStatuses.includes(booking.status)) return query(null);
     Object.assign(booking, update);
     return query({ ...booking });
   }, t);
@@ -371,7 +373,94 @@ test('home visit arrival requires a nearby provider GPS fix before completion', 
   });
   assert.equal(completed.body.data.status, 'completed');
   assert.deepEqual(updates.map(({ filter, update }) => [filter.status, update.status]), [
-    ['in-progress', 'reached'],
+    [{ $in: ['confirmed', 'accepted', 'in-progress', 'in_progress'] }, 'reached'],
     ['reached', 'completed'],
   ]);
+});
+
+test('home bookings started in an older app can be reached and retried safely', async (t) => {
+  const provider = { _id: 'provider-id' };
+  const booking = {
+    _id: 'booking-id',
+    provider: provider._id,
+    status: 'in_progress',
+    serviceMode: 'home',
+    userLocation: { type: 'Point', coordinates: [77, 12] },
+    user: { _id: 'user-id' },
+    service: { name: 'Haircut' },
+    amount: 0,
+  };
+  const updates = [];
+  let arrivalNotifications = 0;
+
+  patch(Provider, 'findOne', async () => provider, t);
+  patch(Booking, 'findOne', async () => booking, t);
+  patch(Booking, 'findOneAndUpdate', (filter, update) => {
+    updates.push({ filter, update });
+    const acceptedStatuses = filter.status.$in || [filter.status];
+    if (!acceptedStatuses.includes(booking.status)) return query(null);
+    Object.assign(booking, update);
+    return query({ ...booking });
+  }, t);
+  patch(Notif, 'sendToUser', async () => { arrivalNotifications += 1; }, t);
+  patch(Notif, 'serviceCompleted', async () => {}, t);
+
+  const req = {
+    user: { _id: 'user-id' },
+    params: { id: booking._id },
+    body: { status: 'reached', providerLat: 12, providerLng: 77 },
+  };
+  const reached = await responseHandler(bookingController.updateProviderBookingStatus, req);
+  assert.equal(reached.body.data.status, 'reached');
+  assert.deepEqual(updates[0].filter.status, {
+    $in: ['confirmed', 'accepted', 'in-progress', 'in_progress'],
+  });
+
+  const retried = await responseHandler(bookingController.updateProviderBookingStatus, req);
+  assert.equal(retried.body.data.status, 'reached');
+  assert.equal(updates.length, 1);
+  assert.equal(arrivalNotifications, 1);
+
+  const completed = await responseHandler(bookingController.updateProviderBookingStatus, {
+    ...req,
+    body: { status: 'completed' },
+  });
+  assert.equal(completed.body.data.status, 'completed');
+});
+
+test('a home booking with a stale start state can be marked reached when GPS confirms arrival', async (t) => {
+  const provider = { _id: 'provider-id' };
+  const booking = {
+    _id: 'booking-id',
+    provider: provider._id,
+    status: 'confirmed',
+    serviceMode: 'home',
+    userLocation: { type: 'Point', coordinates: [77, 12] },
+    user: { _id: 'user-id' },
+    service: { name: 'Haircut' },
+    amount: 0,
+  };
+  let updateFilter;
+
+  patch(Provider, 'findOne', async () => provider, t);
+  patch(Booking, 'findOne', async () => booking, t);
+  patch(Booking, 'findOneAndUpdate', (filter, update) => {
+    updateFilter = filter;
+    const acceptedStatuses = filter.status.$in || [filter.status];
+    if (!acceptedStatuses.includes(booking.status)) return query(null);
+    Object.assign(booking, update);
+    return query({ ...booking });
+  }, t);
+  patch(Notif, 'sendToUser', async () => {}, t);
+
+  const result = await responseHandler(bookingController.updateProviderBookingStatus, {
+    user: { _id: 'user-id' },
+    params: { id: booking._id },
+    body: { status: 'reached', providerLat: 12, providerLng: 77 },
+  });
+
+  assert.equal(result.body.data.status, 'reached');
+  assert.deepEqual(updateFilter.status, {
+    $in: ['confirmed', 'accepted', 'in-progress', 'in_progress'],
+  });
 });
