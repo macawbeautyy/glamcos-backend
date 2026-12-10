@@ -1,9 +1,29 @@
+const mongoose = require('mongoose');
 const Service = require('../models/Service');
 const Category = require('../models/Category');
+const Provider = require('../models/Provider');
 const ApiError = require('../utils/ApiError');
 const ApiResponse = require('../utils/ApiResponse');
 const asyncHandler = require('../utils/asyncHandler');
 const { parsePagination } = require('../utils/helpers');
+
+const FREE_TEST_TAG = 'free-test-booking';
+
+const requireActiveProviderUser = async (providerId) => {
+  if (!mongoose.Types.ObjectId.isValid(providerId)) {
+    throw ApiError.badRequest('Select an active provider for the free test service');
+  }
+
+  const provider = await Provider.findOne({
+    user: providerId,
+    status: { $in: ['active', 'approved'] },
+  });
+  if (!provider) {
+    throw ApiError.badRequest('The selected account does not have an active provider profile');
+  }
+
+  return provider.user;
+};
 
 /**
  * @desc    Get all services for admin (no status filter)
@@ -59,18 +79,22 @@ const getPendingServices = asyncHandler(async (req, res) => {
 const createServiceAsAdmin = asyncHandler(async (req, res) => {
   const {
     name, description, category, price, duration,
-    thumbnail, image, tags, serviceArea,
+    thumbnail, image, tags, serviceArea, provider: requestedProvider,
   } = req.body;
 
   // Validate category
   const cat = await Category.findById(category);
   if (!cat) throw ApiError.badRequest('Category does not exist');
 
+  const provider = Array.isArray(tags) && tags.includes(FREE_TEST_TAG)
+    ? await requireActiveProviderUser(requestedProvider)
+    : req.user.id;
+
   const service = await Service.create({
     name,
     description:  description || `${name} service provided by GlamCos.`,
     category,
-    provider:     req.user.id, // admin's user ID as provider
+    provider,
     price:        Number(price),
     duration:     Number(duration) || 60,
     thumbnail:    thumbnail || image || '',
@@ -98,7 +122,7 @@ const createServiceAsAdmin = asyncHandler(async (req, res) => {
 const updateServiceAsAdmin = asyncHandler(async (req, res) => {
   const {
     name, description, category, price, duration,
-    thumbnail, image, tags, serviceArea, isActive, isFeatured,
+    thumbnail, image, tags, serviceArea, isActive, isFeatured, provider: requestedProvider,
   } = req.body;
 
   const updateData = {};
@@ -114,6 +138,11 @@ const updateServiceAsAdmin = asyncHandler(async (req, res) => {
   if (thumbnail   !== undefined) updateData.thumbnail   = thumbnail;
   if (image       !== undefined) { updateData.thumbnail = image; updateData.images = [image]; }
   if (tags        !== undefined) updateData.tags        = tags;
+  if (requestedProvider !== undefined) {
+    updateData.provider = await requireActiveProviderUser(requestedProvider);
+  } else if (Array.isArray(tags) && tags.includes(FREE_TEST_TAG)) {
+    throw ApiError.badRequest('Select an active provider for the free test service');
+  }
   if (serviceArea !== undefined) updateData.serviceArea = serviceArea;
   if (isActive    !== undefined) updateData.isActive    = isActive;
   if (isFeatured  !== undefined) updateData.isFeatured  = isFeatured;
