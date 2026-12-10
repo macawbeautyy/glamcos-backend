@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const ServiceArea = require('../src/models/ServiceArea');
 const ServiceAreaConfig = require('../src/models/ServiceAreaConfig');
 const Provider = require('../src/models/Provider');
+const Service = require('../src/models/Service');
 const Booking = require('../src/models/Booking');
 const polygon = require('../src/utils/polygon');
 const serviceAreas = require('../src/services/serviceAreas');
@@ -383,6 +384,7 @@ test('provider acceptance revalidates current area membership for home bookings'
   patch(Provider, 'findOne', async () => provider, t);
   patch(Booking, 'findOne', async () => null, t);
   patch(Booking, 'findById', async () => pending, t);
+  patch(Service, 'findOne', () => modelQuery(null), t);
   patch(Booking, 'findOneAndUpdate', (filter) => {
     acceptFilter = filter;
     const result = {

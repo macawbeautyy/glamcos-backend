@@ -9,20 +9,21 @@ const { parsePagination } = require('../utils/helpers');
 
 const FREE_TEST_TAG = 'free-test-booking';
 
-const requireActiveProviderUser = async (providerId) => {
-  if (!mongoose.Types.ObjectId.isValid(providerId)) {
-    throw ApiError.badRequest('Select an active provider for the free test service');
+const requireActiveProviderUsers = async (providerIds) => {
+  const uniqueIds = [...new Set(Array.isArray(providerIds) ? providerIds.map(String) : [])];
+  if (!uniqueIds.length || uniqueIds.some((providerId) => !mongoose.Types.ObjectId.isValid(providerId))) {
+    throw ApiError.badRequest('Select at least one active provider for the free test service');
   }
 
-  const provider = await Provider.findOne({
-    user: providerId,
+  const providers = await Provider.find({
+    user: { $in: uniqueIds },
     status: { $in: ['active', 'approved'] },
-  });
-  if (!provider) {
-    throw ApiError.badRequest('The selected account does not have an active provider profile');
+  }).select('user').lean();
+  if (providers.length !== uniqueIds.length) {
+    throw ApiError.badRequest('Every selected account must have an active provider profile');
   }
 
-  return provider.user;
+  return uniqueIds;
 };
 
 /**
@@ -32,9 +33,11 @@ const requireActiveProviderUser = async (providerId) => {
  */
 const getAllServicesAdmin = asyncHandler(async (req, res) => {
   const services = await Service.find()
+    .select('+testProviderUsers')
     .sort('-createdAt')
     .populate('category', 'name slug icon')
-    .populate('provider', 'firstName lastName email');
+    .populate('provider', 'firstName lastName email')
+    .populate('testProviderUsers', 'firstName lastName email');
 
   return ApiResponse.success(res, {
     data: services,
@@ -79,16 +82,20 @@ const getPendingServices = asyncHandler(async (req, res) => {
 const createServiceAsAdmin = asyncHandler(async (req, res) => {
   const {
     name, description, category, price, duration,
-    thumbnail, image, tags, serviceArea, provider: requestedProvider,
+    thumbnail, image, tags, serviceArea, provider: requestedProvider, providerIds,
   } = req.body;
 
   // Validate category
   const cat = await Category.findById(category);
   if (!cat) throw ApiError.badRequest('Category does not exist');
 
-  const provider = Array.isArray(tags) && tags.includes(FREE_TEST_TAG)
-    ? await requireActiveProviderUser(requestedProvider)
-    : req.user.id;
+  const isFreeTestService = Array.isArray(tags) && tags.includes(FREE_TEST_TAG);
+  const testProviderUsers = isFreeTestService
+    ? await requireActiveProviderUsers(
+      Array.isArray(providerIds) ? providerIds : requestedProvider ? [requestedProvider] : []
+    )
+    : [];
+  const provider = isFreeTestService ? testProviderUsers[0] : req.user.id;
 
   const service = await Service.create({
     name,
@@ -100,6 +107,7 @@ const createServiceAsAdmin = asyncHandler(async (req, res) => {
     thumbnail:    thumbnail || image || '',
     images:       image ? [image] : [],
     tags:         tags || [],
+    testProviderUsers,
     serviceArea:  serviceArea || 'flexible',
     status:       'active',    // auto-approved
     isActive:     true,
@@ -122,7 +130,8 @@ const createServiceAsAdmin = asyncHandler(async (req, res) => {
 const updateServiceAsAdmin = asyncHandler(async (req, res) => {
   const {
     name, description, category, price, duration,
-    thumbnail, image, tags, serviceArea, isActive, isFeatured, provider: requestedProvider,
+    thumbnail, image, tags, serviceArea, isActive, isFeatured,
+    provider: requestedProvider, providerIds,
   } = req.body;
 
   const updateData = {};
@@ -138,10 +147,17 @@ const updateServiceAsAdmin = asyncHandler(async (req, res) => {
   if (thumbnail   !== undefined) updateData.thumbnail   = thumbnail;
   if (image       !== undefined) { updateData.thumbnail = image; updateData.images = [image]; }
   if (tags        !== undefined) updateData.tags        = tags;
-  if (requestedProvider !== undefined) {
-    updateData.provider = await requireActiveProviderUser(requestedProvider);
-  } else if (Array.isArray(tags) && tags.includes(FREE_TEST_TAG)) {
-    throw ApiError.badRequest('Select an active provider for the free test service');
+  if (Array.isArray(tags) && tags.includes(FREE_TEST_TAG)) {
+    const selectedIds = await requireActiveProviderUsers(
+      Array.isArray(providerIds) ? providerIds : requestedProvider ? [requestedProvider] : []
+    );
+    updateData.provider = selectedIds[0];
+    updateData.testProviderUsers = selectedIds;
+  } else {
+    if (tags !== undefined) updateData.testProviderUsers = [];
+    if (requestedProvider !== undefined) {
+      updateData.provider = (await requireActiveProviderUsers([requestedProvider]))[0];
+    }
   }
   if (serviceArea !== undefined) updateData.serviceArea = serviceArea;
   if (isActive    !== undefined) updateData.isActive    = isActive;

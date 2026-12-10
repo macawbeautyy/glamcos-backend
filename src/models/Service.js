@@ -112,6 +112,11 @@ const ServiceSchema = new mongoose.Schema(
       default: [],
       index: true,
     },
+    testProviderUsers: [{
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      select: false,
+    }],
 
     // ---- Inclusions / What you get ----
     inclusions: {

@@ -72,6 +72,7 @@ test('provider booking list includes the pending pool for an active provider', a
   const pending = [{ _id: 'booking-id', status: 'pending', provider: null }];
   let bookingFilter;
   patch(Provider, 'findOne', async () => provider, t);
+  patch(Service, 'find', () => query([]), t);
   patch(Booking, 'find', (filter) => {
     bookingFilter = filter;
     return query(pending);
@@ -120,6 +121,8 @@ test('a customer booking appears in the provider queue and can be accepted', asy
   }, t);
   patch(Provider, 'find', () => ({ select: () => ({ lean: async () => [] }) }), t);
   patch(Provider, 'findOne', async () => provider, t);
+  patch(Service, 'find', () => query([]), t);
+  patch(Service, 'findOne', () => query(null), t);
   patch(Notif, 'bookingReceived', async () => {}, t);
   patch(Notif, 'bookingConfirmed', async () => {}, t);
 
@@ -152,9 +155,16 @@ test('a customer booking appears in the provider queue and can be accepted', asy
 
 test('a tagged free test service can be booked at zero total for a home visit', async (t) => {
   let booking;
+  let providerFilter;
+  const notifiedUsers = [];
+  const selectedProviderUsers = ['provider-user-1', 'provider-user-2'];
   patch(Service, 'findOne', (filter) => {
     assert.equal(filter.tags, 'free-test-booking');
-    return query({ _id: 'service-id' });
+    return query({
+      _id: 'service-id',
+      provider: selectedProviderUsers[0],
+      testProviderUsers: selectedProviderUsers,
+    });
   }, t);
   patch(ServiceAreaConfig, 'findOne', () => query(null), t);
   patch(Booking, 'create', async (data) => {
@@ -169,8 +179,12 @@ test('a tagged free test service can be booked at zero total for a home visit', 
     return booking;
   }, t);
   patch(Booking, 'countDocuments', async () => 1, t);
-  patch(Provider, 'find', () => ({ select: () => ({ lean: async () => [] }) }), t);
+  patch(Provider, 'find', (filter) => {
+    providerFilter = filter;
+    return { select() { return this; }, lean: async () => selectedProviderUsers.map((user) => ({ user })) };
+  }, t);
   patch(Notif, 'bookingReceived', async () => {}, t);
+  patch(Notif, 'newBookingRequest', async (user) => { notifiedUsers.push(user); }, t);
 
   const result = await responseHandler(bookingController.createBooking, {
     user: { _id: 'customer-id', firstName: 'Customer' },
@@ -187,6 +201,58 @@ test('a tagged free test service can be booked at zero total for a home visit', 
   assert.equal(result.statusCode, 201);
   assert.equal(booking.amount, 0);
   assert.equal(booking.serviceMode, 'home');
+  assert.deepEqual(providerFilter.user, { $in: selectedProviderUsers });
+  assert.deepEqual(notifiedUsers, selectedProviderUsers);
+});
+
+test('free test booking queue is visible only to selected provider accounts', async (t) => {
+  const provider = { _id: 'provider-record-id' };
+  let bookingFilter;
+  patch(Provider, 'findOne', async () => provider, t);
+  patch(Service, 'find', () => query([{
+    _id: 'test-service-id',
+    provider: 'provider-user-1',
+    testProviderUsers: ['provider-user-1', 'provider-user-2'],
+  }]), t);
+  patch(Booking, 'find', (filter) => {
+    bookingFilter = filter;
+    return query([]);
+  }, t);
+
+  await responseHandler(bookingController.getProviderBookings, {
+    user: { _id: 'provider-user-2' },
+    query: {},
+  });
+  assert.ok(bookingFilter.$or.some((entry) => entry.service?.$in?.includes('test-service-id')));
+
+  await responseHandler(bookingController.getProviderBookings, {
+    user: { _id: 'provider-user-3' },
+    query: {},
+  });
+  assert.ok(!bookingFilter.$or.some((entry) => entry.service?.$in?.includes('test-service-id')));
+});
+
+test('an unselected provider cannot accept a free test booking', async (t) => {
+  const provider = { _id: 'provider-record-id', status: 'active' };
+  const booking = {
+    _id: 'booking-id',
+    provider: null,
+    status: 'pending',
+    service: 'test-service-id',
+    serviceMode: 'salon',
+  };
+  patch(Provider, 'findOne', async () => provider, t);
+  patch(Booking, 'findOne', async () => null, t);
+  patch(Booking, 'findById', async () => booking, t);
+  patch(Service, 'findOne', () => query({
+    provider: 'selected-user',
+    testProviderUsers: ['selected-user', 'another-selected-user'],
+  }), t);
+
+  await assert.rejects(responseHandler(bookingController.acceptBooking, {
+    user: { _id: 'unselected-user' },
+    params: { id: 'booking-id' },
+  }), (error) => error.statusCode === 403 && /selected providers/.test(error.message));
 });
 
 test('zero-total bookings are rejected for services not marked as the free test service', async (t) => {

@@ -7,6 +7,7 @@ const Service      = require('../models/Service');
 const { Notif }    = require('../services/notifications');
 const loyalty      = require('../services/loyalty');
 const logger       = require('../utils/logger');
+const FREE_TEST_TAG = 'free-test-booking';
 const {
   findCoveringAreas,
   isCoverageEnabled,
@@ -23,6 +24,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
     userLat, userLng,  // customer GPS from mobile app
   } = req.body;
   const bookingAmount = Number(amount);
+  let freeTestProviderUsers = null;
   if (
     !service || !date || !time || amount === undefined || amount === null || amount === '' ||
     !Number.isFinite(bookingAmount) || bookingAmount < 0
@@ -36,10 +38,13 @@ exports.createBooking = asyncHandler(async (req, res) => {
       status: 'active',
       isActive: true,
       isPublished: { $ne: false },
-    }).select('_id').lean();
+    }).select('_id provider +testProviderUsers').lean();
     if (!freeTestService) {
       throw ApiError.badRequest('Zero-total bookings are only available for the active free test service.');
     }
+    freeTestProviderUsers = Array.isArray(freeTestService.testProviderUsers) && freeTestService.testProviderUsers.length
+      ? freeTestService.testProviderUsers.map(String)
+      : freeTestService.provider ? [String(freeTestService.provider)] : [];
   }
 
   const selectedServiceMode = serviceMode || 'salon';
@@ -86,6 +91,9 @@ exports.createBooking = asyncHandler(async (req, res) => {
     const coverageFilter = coverageEnabled && selectedServiceMode === 'home'
       ? { serviceAreas: { $in: coverageAreas.map((area) => area._id) } }
       : {};
+    const testProviderFilter = freeTestProviderUsers === null
+      ? {}
+      : { user: { $in: freeTestProviderUsers } };
     if (userLat && userLng) {
       const lat = parseFloat(userLat), lng = parseFloat(userLng);
       // Try 5 km first, expand to 20 km if nobody nearby
@@ -93,6 +101,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
         providers = await Provider.find({
           isOnline: true, isAvailable: true, status: 'active',
           ...coverageFilter,
+          ...testProviderFilter,
           location: { $near: { $geometry: { type: 'Point', coordinates: [lng, lat] }, $maxDistance: radiusKm * 1000 } },
         }).select('user displayName').lean();
         if (providers.length > 0) {
@@ -102,7 +111,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
       }
     } else {
       providers = await Provider.find({
-        isOnline: true, isAvailable: true, status: 'active', ...coverageFilter,
+        isOnline: true, isAvailable: true, status: 'active', ...coverageFilter, ...testProviderFilter,
       }).select('user').lean();
       logger.info(`[Booking] No GPS — notifying all ${providers.length} online providers`);
     }
@@ -143,9 +152,40 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
   const { status } = req.query;
   const provider = await Provider.findOne({ user: req.user._id });
   if (!provider) throw ApiError.notFound('Provider profile not found');
-  const filter = status
-    ? { provider: provider._id, status }
-    : { $or: [{ provider: provider._id }, { provider: null, status: 'pending' }] };
+  let filter;
+  if (status) {
+    filter = { provider: provider._id, status };
+  } else {
+    const testServices = await Service.find({ tags: FREE_TEST_TAG })
+      .select('_id provider +testProviderUsers')
+      .lean();
+    const testServiceIds = testServices.map((service) => service._id);
+    const eligibleTestServiceIds = testServices
+      .filter((service) => {
+        const selectedUsers = Array.isArray(service.testProviderUsers)
+          ? service.testProviderUsers.map(String)
+          : [];
+        return selectedUsers.length
+          ? selectedUsers.includes(String(req.user._id))
+          : String(service.provider) === String(req.user._id);
+      })
+      .map((service) => service._id);
+    const pendingPoolFilter = { provider: null, status: 'pending' };
+    const pendingFilters = [];
+    if (testServiceIds.length) {
+      pendingFilters.push({ ...pendingPoolFilter, service: { $nin: testServiceIds } });
+    } else {
+      pendingFilters.push(pendingPoolFilter);
+    }
+    if (eligibleTestServiceIds.length) {
+      pendingFilters.push({
+        provider: null,
+        status: 'pending',
+        service: { $in: eligibleTestServiceIds },
+      });
+    }
+    filter = { $or: [{ provider: provider._id }, ...pendingFilters] };
+  }
   const bookings = await Booking.find(filter)
     .populate('user', 'firstName lastName phone avatar')
     .populate('service', 'name price image duration category')
@@ -170,6 +210,21 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
   if (!pendingBooking || pendingBooking.status !== 'pending' ||
       (pendingBooking.provider && pendingBooking.provider.toString() !== provider._id.toString())) {
     throw ApiError.notFound('Booking not found, already assigned, or not pending');
+  }
+  const freeTestService = await Service.findOne({
+    _id: pendingBooking.service,
+    tags: FREE_TEST_TAG,
+  }).select('provider +testProviderUsers').lean();
+  if (freeTestService) {
+    const selectedUsers = Array.isArray(freeTestService.testProviderUsers)
+      ? freeTestService.testProviderUsers.map(String)
+      : [];
+    const eligibleUsers = selectedUsers.length
+      ? selectedUsers
+      : freeTestService.provider ? [String(freeTestService.provider)] : [];
+    if (!eligibleUsers.includes(String(req.user._id))) {
+      throw ApiError.forbidden('This free test booking is only available to the selected providers.');
+    }
   }
   if (pendingBooking.serviceMode === 'home' && await isCoverageEnabled()) {
     const coordinates = pendingBooking.userLocation?.coordinates;
