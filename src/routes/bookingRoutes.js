@@ -1,6 +1,6 @@
 const express = require('express');
 const router  = express.Router();
-const { protect, authorize } = require('../middleware/auth');
+const { protect, authorize, requireProvider } = require('../middleware/auth');
 const {
   createBooking,
   getUserBookings,
@@ -25,13 +25,13 @@ router.post('/:id/review',                protect, submitReview);
 
 // ── Provider routes ───────────────────────────────────────────────────────────
 // Provider sees their assigned bookings + pending pool
-router.get('/provider',              protect, authorize('provider', 'admin', 'superadmin'), getProviderBookings);
+router.get('/provider',              protect, requireProvider, getProviderBookings);
 // Provider accepts a pending booking
-router.put('/:id/accept',            protect, authorize('provider', 'admin', 'superadmin'), acceptBooking);
+router.put('/:id/accept',            protect, requireProvider, acceptBooking);
 // Provider rejects/releases a booking
-router.put('/:id/reject',            protect, authorize('provider', 'admin', 'superadmin'), rejectBooking);
+router.put('/:id/reject',            protect, requireProvider, rejectBooking);
 // Provider updates job progress (in-progress, completed)
-router.put('/:id/provider-status',   protect, authorize('provider', 'admin', 'superadmin'), updateProviderBookingStatus);
+router.put('/:id/provider-status',   protect, requireProvider, updateProviderBookingStatus);
 
 // ── Admin routes ──────────────────────────────────────────────────────────────
 router.get('/admin',                 protect, authorize('admin', 'superadmin'), getAllBookings);

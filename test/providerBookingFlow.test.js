@@ -1,0 +1,311 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const Booking = require('../src/models/Booking');
+const Provider = require('../src/models/Provider');
+const Service = require('../src/models/Service');
+const ServiceAreaConfig = require('../src/models/ServiceAreaConfig');
+const bookingController = require('../src/controllers/bookingController');
+const bookingRoutes = require('../src/routes/bookingRoutes');
+const { Notif } = require('../src/services/notifications');
+const loyalty = require('../src/services/loyalty');
+const { requireProvider } = require('../src/middleware/auth');
+
+function patch(target, key, value, t) {
+  const original = target[key];
+  target[key] = value;
+  t.after(() => { target[key] = original; });
+}
+
+function responseHandler(handler, req) {
+  return new Promise((resolve, reject) => {
+    const res = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this; },
+      json(body) { resolve({ statusCode: this.statusCode, body }); },
+    };
+    handler(req, res, (error) => error ? reject(error) : resolve(null));
+  });
+}
+
+function query(value) {
+  return {
+    populate() { return this; },
+    select() { return this; },
+    sort() { return this; },
+    limit() { return this; },
+    lean() { return Promise.resolve(value); },
+    then(resolve, reject) { return Promise.resolve(value).then(resolve, reject); },
+  };
+}
+
+test('provider booking routes require an active provider profile on the shared user account', async (t) => {
+  for (const [path, method] of [
+    ['/provider', 'get'],
+    ['/:id/accept', 'put'],
+    ['/:id/reject', 'put'],
+    ['/:id/provider-status', 'put'],
+  ]) {
+    const route = bookingRoutes.stack.find((layer) =>
+      layer.route?.path === path && layer.route.methods[method]
+    );
+    assert.ok(route, `${method.toUpperCase()} ${path} route exists`);
+    assert.equal(route.route.stack[1].handle, requireProvider);
+  }
+
+  const provider = { _id: 'provider-id', status: 'active' };
+  patch(Provider, 'findOne', async (filter) => {
+    assert.deepEqual(filter, {
+      user: 'user-id',
+      status: { $in: ['active', 'approved'] },
+    });
+    return provider;
+  }, t);
+
+  const req = { user: { _id: 'user-id', role: 'user' } };
+  await responseHandler(requireProvider, req);
+  assert.equal(req.provider, provider);
+});
+
+test('provider booking list includes the pending pool for an active provider', async (t) => {
+  const provider = { _id: 'provider-id' };
+  const pending = [{ _id: 'booking-id', status: 'pending', provider: null }];
+  let bookingFilter;
+  patch(Provider, 'findOne', async () => provider, t);
+  patch(Booking, 'find', (filter) => {
+    bookingFilter = filter;
+    return query(pending);
+  }, t);
+
+  const result = await responseHandler(bookingController.getProviderBookings, {
+    user: { _id: 'user-id' },
+    query: {},
+  });
+
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(bookingFilter, {
+    $or: [
+      { provider: provider._id },
+      { provider: null, status: 'pending' },
+    ],
+  });
+  assert.deepEqual(result.body.data, pending);
+});
+
+test('a customer booking appears in the provider queue and can be accepted', async (t) => {
+  const provider = { _id: 'provider-id' };
+  let booking;
+
+  patch(Booking, 'create', async (data) => {
+    booking = {
+      ...data,
+      _id: 'booking-id',
+      status: 'pending',
+      provider: null,
+      populate: async function () {
+        this.service = { name: 'Haircut' };
+        return this;
+      },
+    };
+    return booking;
+  }, t);
+  patch(Booking, 'countDocuments', async () => 1, t);
+  patch(Booking, 'find', () => query([booking]), t);
+  patch(Booking, 'findOne', async () => null, t);
+  patch(Booking, 'findById', async () => booking, t);
+  patch(Booking, 'findOneAndUpdate', (filter, update) => {
+    if (filter.status !== booking.status) return query(null);
+    Object.assign(booking, update);
+    return query({ ...booking });
+  }, t);
+  patch(Provider, 'find', () => ({ select: () => ({ lean: async () => [] }) }), t);
+  patch(Provider, 'findOne', async () => provider, t);
+  patch(Notif, 'bookingReceived', async () => {}, t);
+  patch(Notif, 'bookingConfirmed', async () => {}, t);
+
+  const created = await responseHandler(bookingController.createBooking, {
+    user: { _id: 'customer-id', firstName: 'Customer' },
+    body: {
+      service: 'service-id',
+      date: '2026-12-11',
+      time: '10:00 AM',
+      amount: 100,
+      serviceMode: 'salon',
+    },
+  });
+  assert.equal(created.statusCode, 201);
+  assert.equal(booking.status, 'pending');
+
+  const queued = await responseHandler(bookingController.getProviderBookings, {
+    user: { _id: 'provider-user-id' },
+    query: {},
+  });
+  assert.equal(queued.body.data[0]._id, 'booking-id');
+
+  const accepted = await responseHandler(bookingController.acceptBooking, {
+    user: { _id: 'provider-user-id' },
+    params: { id: 'booking-id' },
+  });
+  assert.equal(accepted.body.data.status, 'confirmed');
+  assert.equal(accepted.body.data.provider, provider._id);
+});
+
+test('a tagged free test service can be booked at zero total for a home visit', async (t) => {
+  let booking;
+  patch(Service, 'findOne', (filter) => {
+    assert.equal(filter.tags, 'free-test-booking');
+    return query({ _id: 'service-id' });
+  }, t);
+  patch(ServiceAreaConfig, 'findOne', () => query(null), t);
+  patch(Booking, 'create', async (data) => {
+    booking = {
+      ...data,
+      _id: 'free-booking-id',
+      populate: async function () {
+        this.service = { name: 'Free Test Home Service' };
+        return this;
+      },
+    };
+    return booking;
+  }, t);
+  patch(Booking, 'countDocuments', async () => 1, t);
+  patch(Provider, 'find', () => ({ select: () => ({ lean: async () => [] }) }), t);
+  patch(Notif, 'bookingReceived', async () => {}, t);
+
+  const result = await responseHandler(bookingController.createBooking, {
+    user: { _id: 'customer-id', firstName: 'Customer' },
+    body: {
+      service: 'service-id',
+      date: '2026-12-11',
+      time: '10:00 AM',
+      amount: 0,
+      serviceMode: 'home',
+      homeAddress: 'Test address',
+    },
+  });
+
+  assert.equal(result.statusCode, 201);
+  assert.equal(booking.amount, 0);
+  assert.equal(booking.serviceMode, 'home');
+});
+
+test('zero-total bookings are rejected for services not marked as the free test service', async (t) => {
+  let bookingCreated = false;
+  patch(Service, 'findOne', () => query(null), t);
+  patch(Booking, 'create', async () => { bookingCreated = true; }, t);
+
+  await assert.rejects(responseHandler(bookingController.createBooking, {
+    user: { _id: 'customer-id' },
+    body: {
+      service: 'service-id',
+      date: '2026-12-11',
+      time: '10:00 AM',
+      amount: 0,
+      serviceMode: 'salon',
+    },
+  }), (error) => error.statusCode === 400 && /free test service/.test(error.message));
+
+  assert.equal(bookingCreated, false);
+});
+
+test('salon bookings progress from confirmed to in-progress to completed without a home-arrival step', async (t) => {
+  const provider = { _id: 'provider-id' };
+  const booking = {
+    _id: 'booking-id',
+    provider: provider._id,
+    status: 'confirmed',
+    serviceMode: 'salon',
+    user: { _id: 'user-id' },
+    service: { name: 'Haircut' },
+    amount: 100,
+  };
+  const updates = [];
+
+  patch(Provider, 'findOne', async () => provider, t);
+  patch(Booking, 'findOne', async () => booking, t);
+  patch(Booking, 'findOneAndUpdate', (filter, update) => {
+    updates.push({ filter, update });
+    if (filter.status !== booking.status) return query(null);
+    Object.assign(booking, update);
+    return query({ ...booking });
+  }, t);
+  patch(Notif, 'providerOnTheWay', async () => {}, t);
+  patch(Notif, 'serviceCompleted', async () => {}, t);
+  patch(loyalty, 'earnFromBooking', async () => {}, t);
+
+  await assert.rejects(responseHandler(bookingController.updateProviderBookingStatus, {
+    user: { _id: 'user-id' },
+    params: { id: booking._id },
+    body: { status: 'completed' },
+  }), (error) => error.statusCode === 409);
+
+  const started = await responseHandler(bookingController.updateProviderBookingStatus, {
+    user: { _id: 'user-id' },
+    params: { id: booking._id },
+    body: { status: 'in-progress' },
+  });
+  assert.equal(started.body.data.status, 'in-progress');
+
+  const completed = await responseHandler(bookingController.updateProviderBookingStatus, {
+    user: { _id: 'user-id' },
+    params: { id: booking._id },
+    body: { status: 'completed' },
+  });
+  assert.equal(completed.body.data.status, 'completed');
+  assert.deepEqual(updates.map(({ filter, update }) => [filter.status, update.status]), [
+    ['confirmed', 'in-progress'],
+    ['in-progress', 'completed'],
+  ]);
+});
+
+test('home visit arrival requires a nearby provider GPS fix before completion', async (t) => {
+  const provider = { _id: 'provider-id' };
+  const booking = {
+    _id: 'booking-id',
+    provider: provider._id,
+    status: 'in-progress',
+    serviceMode: 'home',
+    userLocation: { type: 'Point', coordinates: [77, 12] },
+    user: { _id: 'user-id' },
+    service: { name: 'Haircut' },
+    amount: 100,
+  };
+  const updates = [];
+
+  patch(Provider, 'findOne', async () => provider, t);
+  patch(Booking, 'findOne', async () => booking, t);
+  patch(Booking, 'findOneAndUpdate', (filter, update) => {
+    updates.push({ filter, update });
+    if (filter.status !== booking.status) return query(null);
+    Object.assign(booking, update);
+    return query({ ...booking });
+  }, t);
+  patch(Notif, 'sendToUser', async () => {}, t);
+  patch(Notif, 'serviceCompleted', async () => {}, t);
+  patch(loyalty, 'earnFromBooking', async () => {}, t);
+
+  await assert.rejects(responseHandler(bookingController.updateProviderBookingStatus, {
+    user: { _id: 'user-id' },
+    params: { id: booking._id },
+    body: { status: 'reached', providerLat: 13, providerLng: 78 },
+  }), (error) => error.statusCode === 400 && /within 50 m/.test(error.message));
+  assert.equal(updates.length, 0);
+
+  const reached = await responseHandler(bookingController.updateProviderBookingStatus, {
+    user: { _id: 'user-id' },
+    params: { id: booking._id },
+    body: { status: 'reached', providerLat: 12, providerLng: 77 },
+  });
+  assert.equal(reached.body.data.status, 'reached');
+
+  const completed = await responseHandler(bookingController.updateProviderBookingStatus, {
+    user: { _id: 'user-id' },
+    params: { id: booking._id },
+    body: { status: 'completed' },
+  });
+  assert.equal(completed.body.data.status, 'completed');
+  assert.deepEqual(updates.map(({ filter, update }) => [filter.status, update.status]), [
+    ['in-progress', 'reached'],
+    ['reached', 'completed'],
+  ]);
+});

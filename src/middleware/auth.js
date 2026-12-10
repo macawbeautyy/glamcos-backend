@@ -9,6 +9,11 @@ const getUser = () => {
   if (!User) User = require('../models/User');
   return User;
 };
+let Provider;
+const getProvider = () => {
+  if (!Provider) Provider = require('../models/Provider');
+  return Provider;
+};
 
 /**
  * Protect routes - verify JWT token
@@ -82,6 +87,21 @@ const authorize = (...roles) => {
   };
 };
 
+const requireProvider = asyncHandler(async (req, _res, next) => {
+  if (!req.user) throw ApiError.unauthorized('Authentication required.');
+
+  const provider = await getProvider().findOne({
+    user: req.user._id,
+    status: { $in: ['active', 'approved'] },
+  });
+  if (!provider) {
+    throw ApiError.forbidden('An active provider profile is required to access this resource.');
+  }
+
+  req.provider = provider;
+  next();
+});
+
 /**
  * Optional auth - attaches user if token present, continues if not
  */
@@ -105,4 +125,4 @@ const optionalAuth = asyncHandler(async (req, _res, next) => {
   next();
 });
 
-module.exports = { protect, authorize, optionalAuth };
+module.exports = { protect, authorize, requireProvider, optionalAuth };

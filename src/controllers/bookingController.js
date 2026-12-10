@@ -3,6 +3,7 @@ const ApiError     = require('../utils/ApiError');
 const ApiResponse  = require('../utils/ApiResponse');
 const Booking      = require('../models/Booking');
 const Provider     = require('../models/Provider');
+const Service      = require('../models/Service');
 const { Notif }    = require('../services/notifications');
 const loyalty      = require('../services/loyalty');
 const logger       = require('../utils/logger');
@@ -21,7 +22,25 @@ exports.createBooking = asyncHandler(async (req, res) => {
     serviceMode, homeAddress, paymentMode,
     userLat, userLng,  // customer GPS from mobile app
   } = req.body;
-  if (!service || !date || !time || !amount) throw new ApiError(400, 'service, date, time and amount are required');
+  const bookingAmount = Number(amount);
+  if (
+    !service || !date || !time || amount === undefined || amount === null || amount === '' ||
+    !Number.isFinite(bookingAmount) || bookingAmount < 0
+  ) {
+    throw ApiError.badRequest('service, date, time and a valid non-negative amount are required');
+  }
+  if (bookingAmount === 0) {
+    const freeTestService = await Service.findOne({
+      _id: service,
+      tags: 'free-test-booking',
+      status: 'active',
+      isActive: true,
+      isPublished: { $ne: false },
+    }).select('_id').lean();
+    if (!freeTestService) {
+      throw ApiError.badRequest('Zero-total bookings are only available for the active free test service.');
+    }
+  }
 
   const selectedServiceMode = serviceMode || 'salon';
   let coverageAreas = [];
@@ -40,7 +59,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
   }
 
   const booking = await Booking.create({
-    user: req.user._id, service, stylist: stylist || null, date, time, amount,
+    user: req.user._id, service, stylist: stylist || null, date, time, amount: bookingAmount,
     address: homeAddress || address,
     homeAddress: homeAddress || undefined,
     notes,
@@ -123,7 +142,7 @@ exports.getUserBookings = asyncHandler(async (req, res) => {
 exports.getProviderBookings = asyncHandler(async (req, res) => {
   const { status } = req.query;
   const provider = await Provider.findOne({ user: req.user._id });
-  if (!provider) throw new ApiError(404, 'Provider profile not found');
+  if (!provider) throw ApiError.notFound('Provider profile not found');
   const filter = status
     ? { provider: provider._id, status }
     : { $or: [{ provider: provider._id }, { provider: null, status: 'pending' }] };
@@ -138,19 +157,19 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
 
 exports.acceptBooking = asyncHandler(async (req, res) => {
   const provider = await Provider.findOne({ user: req.user._id, status: 'active' });
-  if (!provider) throw new ApiError(403, 'Only active providers can accept bookings');
+  if (!provider) throw ApiError.forbidden('Only active providers can accept bookings');
 
   // ── One-active-order rule ─────────────────────────────────────────────────
   const activeStatuses = ['confirmed', 'in-progress', 'reached'];
   const alreadyActive = await Booking.findOne({ provider: provider._id, status: { $in: activeStatuses } });
   if (alreadyActive) {
-    throw new ApiError(409, 'You already have an active booking. Complete it before accepting a new one.');
+    throw ApiError.conflict('You already have an active booking. Complete it before accepting a new one.');
   }
 
   const pendingBooking = await Booking.findById(req.params.id);
   if (!pendingBooking || pendingBooking.status !== 'pending' ||
       (pendingBooking.provider && pendingBooking.provider.toString() !== provider._id.toString())) {
-    throw new ApiError(404, 'Booking not found, already assigned, or not pending');
+    throw ApiError.notFound('Booking not found, already assigned, or not pending');
   }
   if (pendingBooking.serviceMode === 'home' && await isCoverageEnabled()) {
     const coordinates = pendingBooking.userLocation?.coordinates;
@@ -173,7 +192,7 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
   ).populate('user', 'firstName lastName phone')
    .populate('service', 'name price duration image')
    .populate('provider', 'displayName avatar');
-  if (!booking) throw new ApiError(404, 'Booking not found, already assigned, or not pending');
+  if (!booking) throw ApiError.notFound('Booking not found, already assigned, or not pending');
   try {
     await Notif.bookingConfirmed(booking.user._id, { bookingId: booking._id.toString(), serviceName: booking.service?.name || 'your service', date: booking.date });
   } catch (_) {}
@@ -198,34 +217,49 @@ const REACHED_RADIUS_M = 50; // metres — provider must be within 50 m of user
 exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
   const { status, providerLat, providerLng } = req.body;
   const allowed = ['in-progress', 'reached', 'completed'];
-  if (!allowed.includes(status)) throw new ApiError(400, 'Status must be one of: ' + allowed.join(', '));
+  if (!allowed.includes(status)) throw ApiError.badRequest('Status must be one of: ' + allowed.join(', '));
 
   const provider = await Provider.findOne({ user: req.user._id, status: 'active' });
-  if (!provider) throw new ApiError(403, 'Only active providers can update booking status');
+  if (!provider) throw ApiError.forbidden('Only active providers can update booking status');
 
-  // ── Proximity gate for 'reached' ──────────────────────────────────────────
+  const currentBooking = await Booking.findOne({ _id: req.params.id, provider: provider._id });
+  if (!currentBooking) throw ApiError.notFound('Booking not found or not assigned to you');
+
+  const isHomeVisit = currentBooking.serviceMode === 'home';
+  let expectedStatus;
+  if (status === 'in-progress') {
+    expectedStatus = currentBooking.status === 'accepted' ? 'accepted' : 'confirmed';
+  } else if (status === 'reached') {
+    if (!isHomeVisit) throw ApiError.badRequest('Only home-visit bookings can be marked as reached');
+    expectedStatus = 'in-progress';
+  } else {
+    expectedStatus = isHomeVisit ? 'reached' : 'in-progress';
+  }
+  if (currentBooking.status !== expectedStatus) {
+    throw ApiError.conflict(`Cannot mark this booking as ${status} from its current status.`);
+  }
+
+  // Home-visit arrival is GPS-gated when the customer pinned a location.
   if (status === 'reached') {
-    const booking = await Booking.findOne({ _id: req.params.id, provider: provider._id });
-    if (!booking) throw new ApiError(404, 'Booking not found or not assigned to you');
-
-    const userCoords = booking.userLocation?.coordinates;
-    if (userCoords?.length === 2 && providerLat && providerLng) {
+    const userCoords = currentBooking.userLocation?.coordinates;
+    if (userCoords?.length === 2) {
+      const lat = Number(providerLat);
+      const lng = Number(providerLng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        throw ApiError.badRequest('Provider location is required to confirm arrival.');
+      }
       const [userLng, userLat] = userCoords; // GeoJSON: [lng, lat]
-      const dist = distanceMetres(
-        parseFloat(providerLat), parseFloat(providerLng),
-        userLat, userLng
-      );
+      const dist = distanceMetres(lat, lng, userLat, userLng);
       if (dist > REACHED_RADIUS_M) {
-        throw new ApiError(400, `You are ${Math.round(dist)} m away. You must be within ${REACHED_RADIUS_M} m of the customer to mark as Reached.`);
+        throw ApiError.badRequest(`You are ${Math.round(dist)} m away. You must be within ${REACHED_RADIUS_M} m of the customer to mark as Reached.`);
       }
     }
-    // No user GPS stored → allow without proximity check
   }
 
   const booking = await Booking.findOneAndUpdate(
-    { _id: req.params.id, provider: provider._id }, { status }, { new: true }
+    { _id: req.params.id, provider: provider._id, status: expectedStatus }, { status }, { new: true }
   ).populate('user', 'firstName lastName phone').populate('service', 'name price');
-  if (!booking) throw new ApiError(404, 'Booking not found or not assigned to you');
+  if (!booking) throw ApiError.conflict('Booking status changed. Refresh and try again.');
 
   if (status === 'completed') {
     Notif.serviceCompleted(booking.user._id, { bookingId: booking._id, serviceName: booking.service?.name || 'your service' }).catch(() => {});
@@ -248,21 +282,21 @@ exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
 
 exports.assignProvider = asyncHandler(async (req, res) => {
   const { providerId } = req.body;
-  if (!providerId) throw new ApiError(400, 'providerId is required');
+  if (!providerId) throw ApiError.badRequest('providerId is required');
   const provider = await Provider.findById(providerId);
-  if (!provider) throw new ApiError(404, 'Provider not found');
+  if (!provider) throw ApiError.notFound('Provider not found');
   const booking = await Booking.findByIdAndUpdate(
     req.params.id, { provider: providerId, status: 'confirmed' }, { new: true }
   ).populate('user', 'firstName lastName phone').populate('service', 'name price').populate('provider', 'displayName avatar');
-  if (!booking) throw new ApiError(404, 'Booking not found');
+  if (!booking) throw ApiError.notFound('Booking not found');
   return ok(res, booking, 'Provider assigned');
 });
 
 exports.rejectBooking = asyncHandler(async (req, res) => {
   const provider = await Provider.findOne({ user: req.user._id, status: 'active' });
-  if (!provider) throw new ApiError(403, 'Only active providers can reject bookings');
+  if (!provider) throw ApiError.forbidden('Only active providers can reject bookings');
   const booking = await Booking.findById(req.params.id);
-  if (!booking) throw new ApiError(404, 'Booking not found');
+  if (!booking) throw ApiError.notFound('Booking not found');
   if (booking.status === 'confirmed' && booking.provider?.toString() === provider._id.toString()) {
     booking.provider = null;
     booking.status   = 'pending';
@@ -272,7 +306,7 @@ exports.rejectBooking = asyncHandler(async (req, res) => {
   if (booking.status === 'pending' && !booking.provider) {
     return ok(res, booking, 'Booking skipped');
   }
-  throw new ApiError(400, 'Cannot reject this booking in its current state');
+  throw ApiError.badRequest('Cannot reject this booking in its current state');
 });
 
 exports.getAllBookings = asyncHandler(async (req, res) => {
@@ -297,14 +331,14 @@ exports.updateBookingStatus = asyncHandler(async (req, res) => {
     .populate('service', 'name price')
     .populate('user', 'firstName lastName email phone')
     .populate('provider', 'displayName');
-  if (!booking) throw new ApiError(404, 'Booking not found');
+  if (!booking) throw ApiError.notFound('Booking not found');
   return ok(res, booking, 'Booking status updated');
 });
 
 exports.cancelBooking = asyncHandler(async (req, res) => {
   const booking = await Booking.findOne({ _id: req.params.id, user: req.user._id });
-  if (!booking) throw new ApiError(404, 'Booking not found');
-  if (booking.status === 'completed') throw new ApiError(400, 'Cannot cancel a completed booking');
+  if (!booking) throw ApiError.notFound('Booking not found');
+  if (booking.status === 'completed') throw ApiError.badRequest('Cannot cancel a completed booking');
   booking.status       = 'cancelled';
   booking.cancelReason = req.body.reason || 'Cancelled by user';
   await booking.save();
@@ -323,11 +357,11 @@ exports.getRebookingSuggestions = asyncHandler(async (req, res) => {
 
 exports.submitReview = asyncHandler(async (req, res) => {
   const { rating, comment } = req.body;
-  if (!rating || rating < 1 || rating > 5) throw new ApiError(400, 'Rating must be a number between 1 and 5');
+  if (!rating || rating < 1 || rating > 5) throw ApiError.badRequest('Rating must be a number between 1 and 5');
   const booking = await Booking.findOne({ _id: req.params.id, user: req.user._id });
-  if (!booking) throw new ApiError(404, 'Booking not found');
-  if (booking.status !== 'completed') throw new ApiError(400, 'You can only review a completed booking');
-  if (booking.review && booking.review.rating) throw new ApiError(409, 'You have already submitted a review for this booking');
+  if (!booking) throw ApiError.notFound('Booking not found');
+  if (booking.status !== 'completed') throw ApiError.badRequest('You can only review a completed booking');
+  if (booking.review && booking.review.rating) throw ApiError.conflict('You have already submitted a review for this booking');
   booking.review = { rating: Number(rating), comment: (comment || '').trim().slice(0, 500), createdAt: new Date() };
   await booking.save();
   // Award loyalty bonus for writing a review (fire-and-forget)

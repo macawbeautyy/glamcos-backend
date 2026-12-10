@@ -24,7 +24,7 @@ const {
   deletePortfolioImage,
 } = require('../controllers/providerController');
 
-const { protect, authorize } = require('../middleware/auth');
+const { protect, authorize, requireProvider } = require('../middleware/auth');
 
 // Multer for portfolio image uploads (memory storage, max 5 MB)
 const multer = require('multer');
@@ -42,19 +42,19 @@ router.post('/apply',              protect, applyAsProvider);
 router.post('/kyc',                protect, submitKYC);
 router.post('/bank',               protect, submitBankDetails);
 router.get('/me',                  protect, getMyProviderProfile);
-router.put('/availability',        protect, updateAvailability);
-router.put('/location',            protect, updateProviderLocation); // GPS ping every 30s
-router.put('/services',            protect, updateServicesOffered);
-router.get('/dashboard',           protect, getProviderDashboard);
-router.get('/earnings',            protect, getProviderEarnings);
+router.put('/availability',        protect, requireProvider, updateAvailability);
+router.put('/location',            protect, requireProvider, updateProviderLocation);
+router.put('/services',            protect, requireProvider, updateServicesOffered);
+router.get('/dashboard',           protect, requireProvider, getProviderDashboard);
+router.get('/earnings',            protect, requireProvider, getProviderEarnings);
 
 // ── Portfolio ──────────────────────────────────────────────────────────────────
-router.post('/portfolio',          protect, portfolioUpload.single('image'), uploadPortfolioImage);
-router.delete('/portfolio/:index', protect, deletePortfolioImage);
+router.post('/portfolio',          protect, requireProvider, portfolioUpload.single('image'), uploadPortfolioImage);
+router.delete('/portfolio/:index', protect, requireProvider, deletePortfolioImage);
 
 // ── Dual-Role System routes ───────────────────────────────────────────────────
 router.get('/status',              protect, getProviderStatus);
-router.get('/reviews',             protect, getProviderReviews);
+router.get('/reviews',             protect, requireProvider, getProviderReviews);
 router.put('/switch-mode',         protect, switchMode);
 router.put('/acknowledge-welcome', protect, acknowledgeProviderWelcome);
 
