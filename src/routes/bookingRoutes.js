@@ -3,6 +3,7 @@ const router  = express.Router();
 const { protect, authorize, requireProvider } = require('../middleware/auth');
 const {
   createBooking,
+  getAvailability,
   getUserBookings,
   getProviderBookings,
   acceptBooking,
@@ -18,6 +19,7 @@ const {
 
 // ── User routes ───────────────────────────────────────────────────────────────
 router.post('/',                          protect, createBooking);
+router.get('/availability',               protect, getAvailability);
 router.get('/',                           protect, getUserBookings);
 router.get('/rebooking-suggestions',      protect, getRebookingSuggestions);
 router.put('/:id/cancel',                 protect, cancelBooking);

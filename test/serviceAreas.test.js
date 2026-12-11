@@ -6,6 +6,7 @@ const ServiceAreaConfig = require('../src/models/ServiceAreaConfig');
 const Provider = require('../src/models/Provider');
 const Service = require('../src/models/Service');
 const Booking = require('../src/models/Booking');
+const BookingReservation = require('../src/models/BookingReservation');
 const polygon = require('../src/utils/polygon');
 const serviceAreas = require('../src/services/serviceAreas');
 const bookingController = require('../src/controllers/bookingController');
@@ -17,6 +18,7 @@ const rootRoutes = require('../src/routes');
 const { Notif } = require('../src/services/notifications');
 
 const zoneId = 'aaaaaaaaaaaaaaaaaaaaaaaa';
+const serviceId = '507f1f77bcf86cd799439011';
 const validZone = {
   type: 'Polygon',
   coordinates: [
@@ -52,6 +54,21 @@ function responseHandler(handler, req) {
 function setCoverageMocks(t, enabled, zones = [{ _id: zoneId, name: 'Central', boundary: validZone }]) {
   patch(ServiceArea, 'find', () => modelQuery(zones), t);
   patch(ServiceAreaConfig, 'findOne', () => modelQuery({ isEnabled: enabled }), t);
+}
+
+function activeService(serviceArea = 'on_site') {
+  return {
+    _id: serviceId,
+    name: 'Cleaning',
+    price: 100,
+    duration: 30,
+    status: 'active',
+    isActive: true,
+    isAvailable: true,
+    isPublished: true,
+    serviceArea,
+    tags: [],
+  };
 }
 
 test('validates closed polygons, holes, and rejects malformed geometry', () => {
@@ -302,6 +319,7 @@ test('service-area API is mounted with public read/check routes and protected ad
 
 test('home booking requires coverage, saves the pinned location, and filters provider notifications', async (t) => {
   setCoverageMocks(t, true);
+  patch(Service, 'find', () => modelQuery([activeService()]), t);
   let created;
   let providerFilter;
   patch(Booking, 'create', async (data) => {
@@ -324,7 +342,7 @@ test('home booking requires coverage, saves the pinned location, and filters pro
   const result = await responseHandler(bookingController.createBooking, {
     user: { _id: 'user-id', firstName: 'A' },
     body: {
-      service: 'service-id',
+      service: serviceId,
       date: '2026-12-10',
       time: '10:00',
       amount: 100,
@@ -345,6 +363,7 @@ test('salon bookings do not depend on home-service coverage configuration', asyn
   patch(ServiceAreaConfig, 'findOne', () => {
     throw new Error('home-service coverage must not be queried for salon bookings');
   }, t);
+  patch(Service, 'find', () => modelQuery([activeService('at_provider')]), t);
   let created;
   let providerFilter;
   patch(Booking, 'create', async (data) => {
@@ -360,7 +379,7 @@ test('salon bookings do not depend on home-service coverage configuration', asyn
 
   const result = await responseHandler(bookingController.createBooking, {
     user: { _id: 'user-id', firstName: 'A' },
-    body: { service: 'service-id', date: '2026-12-10', time: '10:00', amount: 100 },
+    body: { service: serviceId, date: '2026-12-10', time: '10:00', amount: 100 },
   });
 
   assert.equal(result.statusCode, 201);
@@ -378,6 +397,10 @@ test('provider acceptance revalidates current area membership for home bookings'
     status: 'pending',
     provider: null,
     serviceMode: 'home',
+    service: serviceId,
+    services: [{ service: serviceId, quantity: 1, duration: 30 }],
+    date: '2030-01-07',
+    time: '10:00 AM',
     userLocation: { coordinates: [2, 2] },
   };
   let acceptFilter;
@@ -385,6 +408,8 @@ test('provider acceptance revalidates current area membership for home bookings'
   patch(Booking, 'findOne', async () => null, t);
   patch(Booking, 'findById', async () => pending, t);
   patch(Service, 'findOne', () => modelQuery(null), t);
+  patch(BookingReservation, 'updateOne', async () => ({ acknowledged: true }), t);
+  patch(BookingReservation, 'findOneAndUpdate', () => modelQuery({ reservations: [] }), t);
   patch(Booking, 'findOneAndUpdate', (filter) => {
     acceptFilter = filter;
     const result = {
@@ -412,13 +437,14 @@ test('provider acceptance revalidates current area membership for home bookings'
 
 test('home booking creation rejects locations outside coverage before persisting', async (t) => {
   setCoverageMocks(t, true);
+  patch(Service, 'find', () => modelQuery([activeService()]), t);
   let createCalled = false;
   patch(Booking, 'create', async () => { createCalled = true; }, t);
 
   await assert.rejects(responseHandler(bookingController.createBooking, {
     user: { _id: 'user-id' },
     body: {
-      service: 'service-id',
+      service: serviceId,
       date: '2026-12-10',
       time: '10:00',
       amount: 100,

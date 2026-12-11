@@ -14,7 +14,15 @@ async function getOrCreateCart(userId) {
 
 async function populatedCart(userId) {
   return ServiceCart.findOne({ user: userId })
-    .populate('items.service', 'name slug description shortDescription price comparePrice duration images thumbnail category status isActive isAvailable isPublished genderEligibility availableCities serviceArea rating totalReviews');
+    .populate({
+      path: 'items.service',
+      select: 'name slug description shortDescription price comparePrice duration images thumbnail category status isActive isAvailable isPublished genderEligibility availableCities serviceArea rating totalReviews recommendedAddOns',
+      populate: {
+        path: 'recommendedAddOns',
+        select: 'name price duration thumbnail images',
+        match: { status: 'active', isActive: true, isAvailable: { $ne: false }, isPublished: { $ne: false } },
+      },
+    });
 }
 
 function normalizeGender(value) {

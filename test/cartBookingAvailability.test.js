@@ -1,0 +1,396 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const Booking = require('../src/models/Booking');
+const Provider = require('../src/models/Provider');
+const Service = require('../src/models/Service');
+const ServiceArea = require('../src/models/ServiceArea');
+const ServiceAreaConfig = require('../src/models/ServiceAreaConfig');
+const BookingReservation = require('../src/models/BookingReservation');
+const bookingController = require('../src/controllers/bookingController');
+const bookingRoutes = require('../src/routes/bookingRoutes');
+const providerController = require('../src/controllers/providerController');
+const providerRoutes = require('../src/routes/providerRoutes');
+const { Notif } = require('../src/services/notifications');
+const { getProviderSlots } = require('../src/services/bookingAvailability');
+const { reserveProviderTime, releaseProviderTime } = require('../src/services/bookingReservations');
+
+const SERVICE_ID = '507f1f77bcf86cd799439011';
+const PROVIDER_ID = '507f191e810c19729de860ea';
+const SECOND_SERVICE_ID = '507f191e810c19729de860eb';
+
+function patch(target, key, value, t) {
+  const original = target[key];
+  target[key] = value;
+  t.after(() => { target[key] = original; });
+}
+
+function responseHandler(handler, req) {
+  return new Promise((resolve, reject) => {
+    const res = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this; },
+      json(body) { resolve({ statusCode: this.statusCode, body }); },
+    };
+    handler(req, res, (error) => error ? reject(error) : resolve(null));
+  });
+}
+
+function query(value) {
+  return {
+    select() { return this; },
+    populate() { return this; },
+    sort() { return this; },
+    limit() { return this; },
+    skip() { return this; },
+    lean() { return Promise.resolve(value); },
+    then(resolve, reject) { return Promise.resolve(value).then(resolve, reject); },
+  };
+}
+
+function activeService(id = SERVICE_ID, { duration = 30, price = 100 } = {}) {
+  return {
+    _id: id,
+    name: `Service ${id}`,
+    price,
+    duration,
+    currency: 'INR',
+    status: 'active',
+    isActive: true,
+    isAvailable: true,
+    isPublished: true,
+    serviceArea: 'on_site',
+    availableCities: [],
+  };
+}
+
+function patchAvailabilityModels(t, { services = [activeService()], providers, bookings = [] } = {}) {
+  patch(ServiceAreaConfig, 'findOne', () => query(null), t);
+  patch(Service, 'find', (filter) => {
+    if (filter.status === 'active') return query(services);
+    return query([]);
+  }, t);
+  patch(Provider, 'find', (filter) => {
+    assert.deepEqual(filter.servicesOffered, {
+      $all: services.map((service) => service._id),
+    });
+    return query(providers);
+  }, t);
+  patch(Booking, 'find', () => query(bookings), t);
+}
+
+test('availability uses serviceItems quantities and returns real provider slots and prices', async (t) => {
+  const provider = {
+    _id: PROVIDER_ID,
+    servicesOffered: [SERVICE_ID],
+    workingHours: { mon: { from: '09:00', to: '12:00', off: false } },
+  };
+  patchAvailabilityModels(t, { providers: [provider] });
+
+  const result = await responseHandler(bookingController.getAvailability, {
+    query: {
+      serviceIds: `${SERVICE_ID},${SERVICE_ID}`,
+      serviceItems: JSON.stringify([{ serviceId: SERVICE_ID, quantity: 2 }]),
+      date: '2030-01-07',
+      serviceMode: 'home',
+      city: 'Toronto',
+      latitude: '43.6532',
+      longitude: '-79.3832',
+    },
+  });
+
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body.data.duration, 60);
+  assert.equal(result.body.data.amount, 200);
+  assert.deepEqual(result.body.data.slots.map(({ time, slot, providerId }) => ({
+    time, slot, providerId,
+  })), [
+    { time: '09:00 AM', slot: '09:00 AM', providerId: PROVIDER_ID },
+    { time: '09:30 AM', slot: '09:30 AM', providerId: PROVIDER_ID },
+    { time: '10:00 AM', slot: '10:00 AM', providerId: PROVIDER_ID },
+    { time: '10:30 AM', slot: '10:30 AM', providerId: PROVIDER_ID },
+    { time: '11:00 AM', slot: '11:00 AM', providerId: PROVIDER_ID },
+  ]);
+});
+
+test('availability blocks overlapping existing appointments and days without working hours', () => {
+  const provider = {
+    _id: PROVIDER_ID,
+    workingHours: { mon: { from: '09:00', to: '12:00', off: false } },
+  };
+  const serviceDurations = new Map([[SERVICE_ID, 30]]);
+  const blocked = getProviderSlots({
+    provider,
+    date: '2030-01-07',
+    duration: 60,
+    now: new Date('2029-01-01T00:00:00Z'),
+    serviceDurations,
+    bookings: [{ provider: PROVIDER_ID, service: SERVICE_ID, time: '09:30 AM' }],
+  });
+  assert.deepEqual(blocked, ['10:00 AM', '10:30 AM', '11:00 AM']);
+  assert.deepEqual(getProviderSlots({
+    provider: { _id: PROVIDER_ID, workingHours: {} },
+    date: '2030-01-07',
+    duration: 30,
+    now: new Date('2029-01-01T00:00:00Z'),
+  }), []);
+});
+
+test('home availability requires an active assigned service area when launch coverage is enabled', async (t) => {
+  const areaId = '507f1f77bcf86cd799439012';
+  const area = {
+    _id: areaId,
+    name: 'Central',
+    boundary: {
+      type: 'Polygon',
+      coordinates: [[
+        [-80, 43], [-79, 43], [-79, 44], [-80, 44], [-80, 43],
+      ]],
+    },
+  };
+  const service = activeService();
+  const provider = {
+    _id: PROVIDER_ID,
+    servicesOffered: [SERVICE_ID],
+    serviceAreas: [areaId],
+    workingHours: { mon: { from: '09:00', to: '10:00', off: false } },
+  };
+  patch(ServiceAreaConfig, 'findOne', () => query({ isEnabled: true }), t);
+  patch(ServiceArea, 'find', (filter) => {
+    assert.deepEqual(filter, { isActive: true });
+    return query([area]);
+  }, t);
+  patch(Service, 'find', (filter) => filter.status === 'active' ? query([service]) : query([]), t);
+  let providerCalls = 0;
+  patch(Provider, 'find', (filter) => {
+    providerCalls += 1;
+    assert.deepEqual(filter.serviceAreas, { $in: [areaId] });
+    return query([provider]);
+  }, t);
+  patch(Booking, 'find', () => query([]), t);
+
+  const request = (latitude, longitude) => responseHandler(bookingController.getAvailability, {
+    query: {
+      serviceIds: SERVICE_ID,
+      serviceItems: JSON.stringify([{ serviceId: SERVICE_ID, quantity: 1 }]),
+      date: '2030-01-07',
+      serviceMode: 'home',
+      latitude,
+      longitude,
+    },
+  });
+  const inside = await request('43.5', '-79.5');
+  assert.equal(inside.body.data.slots.length, 2);
+  assert.equal(providerCalls, 1);
+  const outside = await request('45', '-79.5');
+  assert.equal(outside.body.data.available, false);
+  assert.match(outside.body.data.reason, /No provider/);
+  assert.equal(providerCalls, 1);
+});
+
+test('grouped booking persists a server-priced snapshot and selected provider', async (t) => {
+  const service = activeService(SERVICE_ID, { duration: 25, price: 240 });
+  const secondService = activeService(SECOND_SERVICE_ID, { duration: 40, price: 100 });
+  const provider = {
+    _id: PROVIDER_ID,
+    user: 'provider-user-id',
+    servicesOffered: [SERVICE_ID, SECOND_SERVICE_ID],
+    workingHours: { mon: { from: '09:00', to: '12:00', off: false } },
+  };
+  patchAvailabilityModels(t, { services: [service, secondService], providers: [provider] });
+  let savedBooking = null;
+  let createCalls = 0;
+  patch(Booking, 'findOne', () => query(savedBooking), t);
+  patch(BookingReservation, 'updateOne', async () => ({ acknowledged: true }), t);
+  patch(BookingReservation, 'findOneAndUpdate', () => query({ reservations: [] }), t);
+  let created;
+  patch(Booking, 'create', async (payload) => {
+    createCalls += 1;
+    created = payload;
+    savedBooking = {
+      ...payload,
+      _id: payload._id,
+      populate: async function () {
+        this.service = service;
+        this.provider = provider;
+        return this;
+      },
+    };
+    return savedBooking;
+  }, t);
+  patch(Booking, 'countDocuments', async () => 1, t);
+  patch(Notif, 'bookingReceived', async () => {}, t);
+  patch(Notif, 'newBookingRequest', async () => {}, t);
+
+  const result = await responseHandler(bookingController.createBooking, {
+    user: { _id: 'customer-id', firstName: 'Customer' },
+    body: {
+      services: [
+        { serviceId: SERVICE_ID, quantity: 2 },
+        { serviceId: SECOND_SERVICE_ID, quantity: 1 },
+      ],
+      date: '2030-01-07',
+      time: '09:00 AM',
+      providerId: PROVIDER_ID,
+      serviceMode: 'home',
+      paymentMode: 'pay_online',
+      userLat: 43.6532,
+      userLng: -79.3832,
+      amount: 1,
+    },
+  });
+
+  assert.equal(result.statusCode, 201);
+  assert.equal(created.amount, 580);
+  assert.equal(String(created.service), SERVICE_ID);
+  assert.equal(String(created.provider), PROVIDER_ID);
+  assert.deepEqual(created.services, [
+    { service: service._id, quantity: 2, unitPrice: 240, duration: 25 },
+    { service: secondService._id, quantity: 1, unitPrice: 100, duration: 40 },
+  ]);
+
+  const duplicate = await responseHandler(bookingController.createBooking, {
+    user: { _id: 'customer-id', firstName: 'Customer' },
+    body: {
+      services: [
+        { serviceId: SERVICE_ID, quantity: 2 },
+        { serviceId: SECOND_SERVICE_ID, quantity: 1 },
+      ],
+      date: '2030-01-07',
+      time: '09:00 AM',
+      providerId: PROVIDER_ID,
+      serviceMode: 'home',
+      paymentMode: 'pay_online',
+      userLat: 43.6532,
+      userLng: -79.3832,
+      amount: 1,
+    },
+  });
+  assert.equal(duplicate.statusCode, 200);
+  assert.equal(createCalls, 1);
+});
+
+test('provider-time reservations atomically reject overlapping concurrent slots and release on cancellation', async (t) => {
+  const reservations = [];
+  patch(BookingReservation, 'updateOne', async (filter, update) => {
+    if (update.$pull) {
+      const bookingId = String(update.$pull.reservations.bookingId);
+      for (let index = reservations.length - 1; index >= 0; index -= 1) {
+        if (String(reservations[index].bookingId) === bookingId) reservations.splice(index, 1);
+      }
+    }
+    return { acknowledged: true };
+  }, t);
+  patch(BookingReservation, 'findOneAndUpdate', (filter, update) => {
+    const candidate = update.$push.reservations;
+    assert.deepEqual(filter.reservations.$not.$elemMatch, {
+      startMinute: { $lt: candidate.endMinute },
+      endMinute: { $gt: candidate.startMinute },
+    });
+    const overlaps = reservations.some((entry) =>
+      entry.startMinute < candidate.endMinute && entry.endMinute > candidate.startMinute
+    );
+    if (overlaps) return query(null);
+    reservations.push(candidate);
+    return query({ reservations: [...reservations] });
+  }, t);
+  patch(BookingReservation, 'findOne', () => query({ reservations: [...reservations] }), t);
+
+  const [first, overlapping] = await Promise.all([
+    reserveProviderTime({
+      providerId: PROVIDER_ID,
+      date: '2030-01-07',
+      bookingId: 'booking-one',
+      requestFingerprint: 'fingerprint-one',
+      startMinute: 540,
+      endMinute: 600,
+    }),
+    reserveProviderTime({
+      providerId: PROVIDER_ID,
+      date: '2030-01-07',
+      bookingId: 'booking-two',
+      requestFingerprint: 'fingerprint-two',
+      startMinute: 570,
+      endMinute: 630,
+    }),
+  ]);
+  assert.deepEqual([first.reserved, overlapping.reserved].sort(), [false, true]);
+  const winnerId = first.reserved ? 'booking-one' : 'booking-two';
+  const duplicate = await reserveProviderTime({
+    providerId: PROVIDER_ID,
+    date: '2030-01-07',
+    bookingId: winnerId,
+    requestFingerprint: first.reserved ? 'fingerprint-one' : 'fingerprint-two',
+    startMinute: first.reserved ? 540 : 570,
+    endMinute: first.reserved ? 600 : 630,
+  });
+  assert.equal(duplicate.reserved, true);
+  assert.equal(duplicate.existing, true);
+
+  await releaseProviderTime(PROVIDER_ID, '2030-01-07', winnerId);
+  assert.equal(reservations.length, 0);
+
+  const firstSlot = await reserveProviderTime({
+    providerId: PROVIDER_ID,
+    date: '2030-01-07',
+    bookingId: 'booking-three',
+    requestFingerprint: 'fingerprint-three',
+    startMinute: 540,
+    endMinute: 600,
+  });
+  const adjacentSlot = await reserveProviderTime({
+    providerId: PROVIDER_ID,
+    date: '2030-01-07',
+    bookingId: 'booking-four',
+    requestFingerprint: 'fingerprint-four',
+    startMinute: 600,
+    endMinute: 630,
+  });
+  assert.equal(firstSlot.reserved, true);
+  assert.equal(adjacentSlot.reserved, true);
+});
+
+test('provider working hours endpoint rejects incomplete schedules and saves valid weekly hours', async (t) => {
+  const route = providerRoutes.stack.find((layer) =>
+    layer.route?.path === '/working-hours' && layer.route.methods.put
+  );
+  assert.ok(route);
+  let filter;
+  let update;
+  patch(Provider, 'findOneAndUpdate', (nextFilter, nextUpdate) => {
+    filter = nextFilter;
+    update = nextUpdate;
+    return query({ workingHours: nextUpdate.$set.workingHours });
+  }, t);
+
+  const invalid = Object.fromEntries(
+    ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].map((day) => [day, { off: true }])
+  );
+  delete invalid.sun;
+  await assert.rejects(responseHandler(providerController.updateWorkingHours, {
+    user: { _id: 'user-id' },
+    body: { workingHours: invalid },
+  }), (error) => error.statusCode === 400);
+
+  const schedule = Object.fromEntries(
+    ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].map((day) => [day, { off: true }])
+  );
+  schedule.mon = { off: false, from: '09:00', to: '17:00' };
+  const result = await responseHandler(providerController.updateWorkingHours, {
+    user: { _id: 'user-id' },
+    body: { workingHours: schedule },
+  });
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(filter, { user: 'user-id', status: { $in: ['active', 'approved'] } });
+  assert.equal(update.$set.workingHours.mon.from, '09:00');
+  assert.equal(result.body.data.mon.to, '17:00');
+});
+
+test('availability endpoint is registered before route parameters', () => {
+  const availability = bookingRoutes.stack.find((layer) =>
+    layer.route?.path === '/availability' && layer.route.methods.get
+  );
+  assert.ok(availability);
+  assert.equal(availability.route.stack[availability.route.stack.length - 1].handle,
+    bookingController.getAvailability);
+});

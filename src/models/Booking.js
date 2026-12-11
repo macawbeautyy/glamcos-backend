@@ -3,8 +3,23 @@ const mongoose = require('mongoose');
 const BookingSchema = new mongoose.Schema({
   user:     { type: mongoose.Schema.Types.ObjectId, ref: 'User',     required: true },
   service:  { type: mongoose.Schema.Types.ObjectId, ref: 'Service',  required: true },
+  services: {
+    type: [{
+      service: { type: mongoose.Schema.Types.ObjectId, ref: 'Service', required: true },
+      quantity: { type: Number, min: 1, max: 10, default: 1 },
+      unitPrice: { type: Number, min: 0, required: true },
+      duration: { type: Number, min: 5, required: true },
+    }],
+    default: [],
+  },
+  requestFingerprint: { type: String },
   // Provider assigned to this booking (dual-role system)
   provider: { type: mongoose.Schema.Types.ObjectId, ref: 'Provider', default: null },
+  declinedBy: {
+    type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Provider' }],
+    default: [],
+    select: false,
+  },
   stylist:  { type: mongoose.Schema.Types.ObjectId, ref: 'Stylist' },
   date:    { type: String, required: true },
   time:    { type: String, required: true },
@@ -50,5 +65,6 @@ const BookingSchema = new mongoose.Schema({
 BookingSchema.index({ user: 1, createdAt: -1 });
 BookingSchema.index({ status: 1 });
 BookingSchema.index({ provider: 1, createdAt: -1 });
+BookingSchema.index({ user: 1, requestFingerprint: 1, status: 1 });
 
 module.exports = mongoose.model('Booking', BookingSchema);

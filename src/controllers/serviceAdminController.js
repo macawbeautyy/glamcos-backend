@@ -26,6 +26,29 @@ const requireActiveProviderUsers = async (providerIds) => {
   return uniqueIds;
 };
 
+async function validateRecommendedAddOns(input, serviceId) {
+  if (!Array.isArray(input) || input.length > 20) {
+    throw ApiError.badRequest('Recommended add-ons must be a list of at most 20 services.');
+  }
+  const ids = [...new Set(input.map((value) => String(value?._id || value).trim().toLowerCase()))];
+  if (ids.some((id) => !mongoose.isValidObjectId(id) || id === String(serviceId || '').toLowerCase())) {
+    throw ApiError.badRequest('Recommended add-ons must be valid services and cannot include this service.');
+  }
+  if (!ids.length) return [];
+
+  const available = await Service.find({
+    _id: { $in: ids },
+    status: 'active',
+    isActive: true,
+    isAvailable: { $ne: false },
+    isPublished: { $ne: false },
+  }).select('_id').lean();
+  if (available.length !== ids.length) {
+    throw ApiError.badRequest('Every recommended add-on must be an active, published service.');
+  }
+  return ids;
+}
+
 /**
  * @desc    Get all services for admin (no status filter)
  * @route   GET /api/v1/services/admin/all
@@ -37,7 +60,8 @@ const getAllServicesAdmin = asyncHandler(async (req, res) => {
     .sort('-createdAt')
     .populate('category', 'name slug icon')
     .populate('provider', 'firstName lastName email')
-    .populate('testProviderUsers', 'firstName lastName email');
+    .populate('testProviderUsers', 'firstName lastName email')
+    .populate('recommendedAddOns', 'name price duration thumbnail images status isAvailable isPublished')
 
   return ApiResponse.success(res, {
     data: services,
@@ -82,7 +106,7 @@ const getPendingServices = asyncHandler(async (req, res) => {
 const createServiceAsAdmin = asyncHandler(async (req, res) => {
   const {
     name, description, category, price, duration,
-    thumbnail, image, tags, serviceArea, provider: requestedProvider, providerIds,
+    thumbnail, image, tags, serviceArea, provider: requestedProvider, providerIds, recommendedAddOns,
   } = req.body;
 
   // Validate category
@@ -109,12 +133,18 @@ const createServiceAsAdmin = asyncHandler(async (req, res) => {
     tags:         tags || [],
     testProviderUsers,
     serviceArea:  serviceArea || 'flexible',
+    recommendedAddOns: recommendedAddOns === undefined
+      ? []
+      : await validateRecommendedAddOns(recommendedAddOns),
     status:       'active',    // auto-approved
     isActive:     true,
     isFeatured:   false,
   });
 
-  await service.populate('category', 'name slug');
+  await service.populate([
+    { path: 'category', select: 'name slug' },
+    { path: 'recommendedAddOns', select: 'name price duration thumbnail images' },
+  ]);
 
   return ApiResponse.created(res, {
     data: service,
@@ -131,7 +161,7 @@ const updateServiceAsAdmin = asyncHandler(async (req, res) => {
   const {
     name, description, category, price, duration,
     thumbnail, image, tags, serviceArea, isActive, isFeatured,
-    provider: requestedProvider, providerIds,
+    provider: requestedProvider, providerIds, recommendedAddOns,
   } = req.body;
 
   const updateData = {};
@@ -162,12 +192,16 @@ const updateServiceAsAdmin = asyncHandler(async (req, res) => {
   if (serviceArea !== undefined) updateData.serviceArea = serviceArea;
   if (isActive    !== undefined) updateData.isActive    = isActive;
   if (isFeatured  !== undefined) updateData.isFeatured  = isFeatured;
+  if (recommendedAddOns !== undefined) {
+    updateData.recommendedAddOns = await validateRecommendedAddOns(recommendedAddOns, req.params.id);
+  }
 
   const service = await Service.findByIdAndUpdate(
     req.params.id,
     updateData,
     { new: true, runValidators: true }
-  ).populate('category', 'name slug');
+  ).populate('category', 'name slug')
+   .populate('recommendedAddOns', 'name price duration thumbnail images');
 
   if (!service) throw ApiError.notFound('Service not found');
 

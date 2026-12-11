@@ -52,6 +52,11 @@ const getServices = asyncHandler(async (req, res) => {
       .skip(skip)
       .limit(limit)
       .populate('category', 'name slug icon')
+      .populate({
+        path: 'recommendedAddOns',
+        select: 'name price duration thumbnail images category status isActive isAvailable isPublished',
+        match: { status: 'active', isActive: true, isAvailable: { $ne: false }, isPublished: { $ne: false } },
+      })
       .populate('provider', 'firstName lastName avatar providerProfile.businessName providerProfile.rating'),
     Service.countDocuments(filter),
   ]);
@@ -109,6 +114,11 @@ const getService = asyncHandler(async (req, res) => {
 
   const service = await Service.findOne(filter)
     .populate('category', 'name slug icon')
+    .populate({
+      path: 'recommendedAddOns',
+      select: 'name price duration thumbnail images category status isActive isAvailable isPublished',
+      match: { status: 'active', isActive: true, isAvailable: { $ne: false }, isPublished: { $ne: false } },
+    })
     .populate('provider', 'firstName lastName avatar phone providerProfile');
 
   if (!service) {

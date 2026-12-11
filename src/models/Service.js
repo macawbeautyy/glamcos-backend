@@ -40,6 +40,10 @@ const ServiceSchema = new mongoose.Schema(
       required: [true, 'Provider is required'],
       index: true,
     },
+    recommendedAddOns: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Service' }],
+      default: [],
+    },
 
     // ---- Pricing ----
     price: {

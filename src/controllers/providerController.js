@@ -27,6 +27,33 @@ const asyncHandler = require('../utils/asyncHandler');
 const { firestoreSet, firestoreIncrement, firestoreAdd } = require('../config/firebase');
 const { Notif } = require('../services/notifications');
 
+const PROVIDER_WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+
+function validateWorkingHours(workingHours) {
+  if (!workingHours || typeof workingHours !== 'object' || Array.isArray(workingHours)) {
+    throw ApiError.badRequest('workingHours must define a schedule for each weekday.');
+  }
+  const schedule = {};
+  for (const day of PROVIDER_WEEKDAYS) {
+    const hours = workingHours[day];
+    if (!hours || typeof hours !== 'object' || typeof hours.off !== 'boolean') {
+      throw ApiError.badRequest(`workingHours.${day} must include an off flag.`);
+    }
+    if (hours.off) {
+      schedule[day] = { off: true };
+      continue;
+    }
+    const from = String(hours.from || '');
+    const to = String(hours.to || '');
+    const validTime = (value) => /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+    if (!validTime(from) || !validTime(to) || from >= to) {
+      throw ApiError.badRequest(`workingHours.${day} must have valid 24-hour from and to times.`);
+    }
+    schedule[day] = { from, to, off: false };
+  }
+  return schedule;
+}
+
 // ── User: Apply as Provider ───────────────────────────────────────────────────
 
 const applyAsProvider = asyncHandler(async (req, res) => {
@@ -157,6 +184,20 @@ const updateAvailability = asyncHandler(async (req, res) => {
   return ApiResponse.success(res, {
     data: { isAvailable: provider.isAvailable, isOnline: provider.isOnline },
     message: `You are now ${isOnline ? 'online' : 'offline'}`,
+  });
+});
+
+const updateWorkingHours = asyncHandler(async (req, res) => {
+  const workingHours = validateWorkingHours(req.body?.workingHours);
+  const provider = await Provider.findOneAndUpdate(
+    { user: req.user._id, status: { $in: ['active', 'approved'] } },
+    { $set: { workingHours } },
+    { new: true, runValidators: true }
+  ).select('_id workingHours');
+  if (!provider) throw ApiError.forbidden('An active provider profile is required to edit working hours.');
+  return ApiResponse.success(res, {
+    data: provider.workingHours,
+    message: 'Weekly working hours updated',
   });
 });
 
@@ -588,6 +629,7 @@ module.exports = {
   submitBankDetails,
   getMyProviderProfile,
   updateAvailability,
+  updateWorkingHours,
   updateProviderLocation,
   getProviderDashboard,
   getProviderEarnings,

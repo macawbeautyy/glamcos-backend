@@ -1,9 +1,12 @@
+const crypto = require('crypto');
+const mongoose = require('mongoose');
 const asyncHandler = require('../utils/asyncHandler');
 const ApiError     = require('../utils/ApiError');
 const ApiResponse  = require('../utils/ApiResponse');
 const Booking      = require('../models/Booking');
 const Provider     = require('../models/Provider');
 const Service      = require('../models/Service');
+const { reserveProviderTime, releaseProviderTime } = require('../services/bookingReservations');
 const { Notif }    = require('../services/notifications');
 const loyalty      = require('../services/loyalty');
 const logger       = require('../utils/logger');
@@ -13,47 +16,411 @@ const {
   isCoverageEnabled,
   parseCoordinates,
 } = require('../services/serviceAreas');
+const {
+  getBookingDuration,
+  getProviderSlots,
+  parseDate,
+  parseTime,
+} = require('../services/bookingAvailability');
 
 const ok      = (res, data, message = 'Success')  => ApiResponse.success(res, { data, message });
 const created = (res, data, message = 'Created')  => ApiResponse.created(res, { data, message });
 
+const ACTIVE_BOOKING_STATUSES = ['pending', 'accepted', 'confirmed', 'in-progress', 'reached'];
+
+function requestedServiceItems(input) {
+  if (typeof input === 'string' && input.trim().startsWith('[')) {
+    try {
+      input = JSON.parse(input);
+    } catch (_) {
+      throw ApiError.badRequest('serviceItems must be valid JSON.');
+    }
+  }
+  const rawItems = Array.isArray(input)
+    ? input
+    : typeof input === 'string'
+      ? input.split(',').map((serviceId) => ({ serviceId, quantity: 1 }))
+      : [];
+  if (!rawItems.length || rawItems.length > 20) {
+    throw ApiError.badRequest('Select between 1 and 20 services.');
+  }
+
+  const quantities = new Map();
+  for (const raw of rawItems) {
+    const serviceId = String(
+      typeof raw === 'string' ? raw : raw?.serviceId || raw?.service || raw?._id || ''
+    ).trim().toLowerCase();
+    const quantity = Number(typeof raw === 'string' ? 1 : raw?.quantity ?? 1);
+    if (!/^[a-f\d]{24}$/i.test(serviceId)) {
+      throw ApiError.badRequest('Every selected service must have a valid service ID.');
+    }
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10) {
+      throw ApiError.badRequest('Each service quantity must be between 1 and 10.');
+    }
+    const next = (quantities.get(serviceId) || 0) + quantity;
+    if (next > 10) throw ApiError.badRequest('A service can have at most 10 sessions per booking.');
+    quantities.set(serviceId, next);
+  }
+  return [...quantities].map(([serviceId, quantity]) => ({ serviceId, quantity }));
+}
+
+function getEligibleTestProviderUsers(items) {
+  const testServices = items
+    .map((item) => item.service)
+    .filter((service) => service.tags?.includes(FREE_TEST_TAG));
+  if (!testServices.length) return null;
+
+  return testServices
+    .map((service) => {
+      const users = Array.isArray(service.testProviderUsers)
+        ? service.testProviderUsers.map(String)
+        : [];
+      return new Set(users.length ? users : service.provider ? [String(service.provider)] : []);
+    })
+    .reduce((eligible, current) => new Set([...eligible].filter((userId) => current.has(userId))));
+}
+
+async function getSelectedServices(items) {
+  const services = await Service.find({
+    _id: { $in: items.map((item) => item.serviceId) },
+    status: 'active',
+    isActive: { $ne: false },
+    isAvailable: { $ne: false },
+    isPublished: { $ne: false },
+  }).select('+testProviderUsers').lean();
+  const byId = new Map(services.map((service) => [String(service._id), service]));
+  if (byId.size !== items.length) {
+    throw ApiError.badRequest('One or more selected services are no longer available.');
+  }
+
+  const result = items.map((item) => {
+    const service = byId.get(item.serviceId);
+    const price = Number(service.price);
+    const duration = Number(service.duration);
+    if (!Number.isFinite(price) || price < 0 || !Number.isInteger(duration) || duration < 5) {
+      throw ApiError.badRequest(`Pricing or duration is not configured for ${service.name || 'a selected service'}.`);
+    }
+    return { ...item, service, unitPrice: price, duration };
+  });
+  const totalDuration = result.reduce((sum, item) => sum + item.duration * item.quantity, 0);
+  const totalAmount = result.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
+  if (!Number.isSafeInteger(totalDuration) || totalDuration > 24 * 60 ||
+      !Number.isFinite(totalAmount) || totalAmount < 0) {
+    throw ApiError.badRequest('The selected services exceed supported booking limits.');
+  }
+  if (totalAmount === 0 && !result.every((item) => item.service.tags?.includes('free-test-booking'))) {
+    throw ApiError.badRequest('Zero-total bookings are only available for the active free test service.');
+  }
+  return { items: result, totalDuration, totalAmount };
+}
+
+function validateCity(services, cityValue) {
+  const city = String(cityValue || '').trim().slice(0, 80);
+  for (const { service } of services) {
+    const cities = (service.availableCities || []).map((value) => String(value).toLowerCase());
+    if (cities.length && (!city || !cities.includes(city.toLowerCase()))) {
+      throw ApiError.badRequest(city
+        ? `${service.name} is not available in the selected city.`
+        : 'Select a city to check service availability.');
+    }
+  }
+  return city;
+}
+
+function bookingServiceName(booking) {
+  if (Array.isArray(booking?.services) && booking.services.length) {
+    const names = booking.services
+      .map((item) => item.service?.name)
+      .filter(Boolean);
+    if (names.length) return names.join(', ');
+  }
+  return booking?.service?.name || 'your service';
+}
+
+async function getPersistedBookingDuration(booking) {
+  const duration = getBookingDuration(booking, new Map());
+  if (duration !== null) return duration;
+  const serviceId = booking.service?._id || booking.service;
+  if (!serviceId) return null;
+  const service = await Service.findById(serviceId).select('duration').lean();
+  const serviceDuration = Number(service?.duration);
+  return Number.isInteger(serviceDuration) && serviceDuration >= 5 ? serviceDuration : null;
+}
+
+function assertBookableInterval(date, time, duration) {
+  const startMinute = parseTime(time);
+  if (!parseDate(date) || startMinute === null || !Number.isInteger(duration) || duration < 5) {
+    throw ApiError.conflict('The booking time or service duration is not configured well enough to verify availability.');
+  }
+  return { startMinute, endMinute: startMinute + duration };
+}
+
+async function releaseProviderTimeSafely(providerId, date, bookingId) {
+  try {
+    await releaseProviderTime(providerId, date, bookingId);
+  } catch (error) {
+    logger.warn('[Booking] Could not release provider time reservation:', error.message);
+  }
+}
+
+function getRequestFingerprint({ userId, items, date, time, serviceMode, body }) {
+  const canonical = {
+    userId: String(userId),
+    services: items
+      .map(({ service, quantity }) => ({ serviceId: String(service._id), quantity }))
+      .sort((a, b) => a.serviceId.localeCompare(b.serviceId)),
+    date,
+    startMinute: time,
+    serviceMode,
+    providerId: body.providerId ? String(body.providerId).toLowerCase() : null,
+    city: String(body.city || '').trim().toLowerCase(),
+    latitude: body.latitude ?? body.userLat ?? null,
+    longitude: body.longitude ?? body.userLng ?? null,
+    address: String(body.homeAddress || body.address || '').trim(),
+    paymentMode: body.paymentMode || 'pay_at_salon',
+    stylist: body.stylist ? String(body.stylist) : null,
+    notes: String(body.notes || '').trim(),
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+async function getAvailabilityContext(input) {
+  const { date, serviceMode = 'home', city } = input;
+  if (!parseDate(date)) throw ApiError.badRequest('date must be a valid YYYY-MM-DD date.');
+  if (!['home', 'salon'].includes(serviceMode)) {
+    throw ApiError.badRequest('serviceMode must be home or salon.');
+  }
+  const items = requestedServiceItems(
+    input.serviceItems ?? input.services ?? input.serviceIds ?? input.serviceId ?? input.service
+  );
+  const selection = await getSelectedServices(items);
+  const eligibleTestProviderUsers = getEligibleTestProviderUsers(selection.items);
+  validateCity(selection.items, city);
+
+  for (const { service } of selection.items) {
+    if (serviceMode === 'home' && !['on_site', 'flexible'].includes(service.serviceArea)) {
+      throw ApiError.badRequest(`${service.name} is not available as a home service.`);
+    }
+    if (serviceMode === 'salon' && !['at_provider', 'flexible'].includes(service.serviceArea)) {
+      throw ApiError.badRequest(`${service.name} is not available at a provider location.`);
+    }
+  }
+
+  const coverageEnabled = serviceMode === 'home' && await isCoverageEnabled();
+  let coordinates = null;
+  let coverageAreas = [];
+  if (serviceMode === 'home' && (coverageEnabled || input.latitude != null || input.longitude != null ||
+      input.userLat != null || input.userLng != null)) {
+    try {
+      coordinates = parseCoordinates(input.latitude ?? input.userLat, input.longitude ?? input.userLng);
+    } catch (_) {
+      throw ApiError.badRequest('Provide valid latitude and longitude to check home-service availability.');
+    }
+  }
+  if (coverageEnabled && coordinates) {
+    coverageAreas = await findCoveringAreas(coordinates.latitude, coordinates.longitude);
+  }
+
+  const providerFilter = {
+    status: { $in: ['active', 'approved'] },
+    servicesOffered: { $all: selection.items.map((item) => item.service._id) },
+  };
+  if (eligibleTestProviderUsers) {
+    providerFilter.user = { $in: [...eligibleTestProviderUsers] };
+  }
+  if (coverageEnabled) {
+    if (!coordinates) throw ApiError.badRequest('Pin your exact location to check home-service availability.');
+    if (!coverageAreas.length) {
+      return { ...selection, serviceMode, city, coverageEnabled, coordinates, coverageAreas, providers: [] };
+    }
+    providerFilter.serviceAreas = { $in: coverageAreas.map((area) => area._id) };
+  }
+  if (input.providerId) {
+    if (!/^[a-f\d]{24}$/i.test(String(input.providerId))) {
+      throw ApiError.badRequest('providerId must be a valid provider ID.');
+    }
+    providerFilter._id = String(input.providerId).toLowerCase();
+  }
+
+  const providers = await Provider.find(providerFilter)
+    .select('_id user servicesOffered serviceAreas workingHours')
+    .sort({ _id: 1 })
+    .lean();
+  if (!providers.length) {
+    return { ...selection, serviceMode, city, coverageEnabled, coordinates, coverageAreas, providers: [] };
+  }
+
+  const bookings = await Booking.find({
+    date,
+    status: { $in: ACTIVE_BOOKING_STATUSES },
+    $or: [
+      { provider: { $in: providers.map((provider) => provider._id) } },
+      { provider: null, status: 'pending' },
+    ],
+  }).select('provider service services time status').lean();
+
+  const serviceIds = new Set();
+  for (const booking of bookings) {
+    if (booking.service) serviceIds.add(String(booking.service));
+    for (const item of booking.services || []) {
+      if (item.service) serviceIds.add(String(item.service));
+    }
+  }
+  const serviceDurations = new Map();
+  if (serviceIds.size) {
+    const bookedServices = await Service.find({ _id: { $in: [...serviceIds] } })
+      .select('_id duration').lean();
+    for (const service of bookedServices) serviceDurations.set(String(service._id), Number(service.duration));
+  }
+
+  return {
+    ...selection,
+    serviceMode,
+    city,
+    coverageEnabled,
+    coordinates,
+    coverageAreas,
+    providers,
+    bookings,
+    serviceDurations,
+  };
+}
+
+function slotsByProvider(context, date, now = new Date()) {
+  const { providers = [], bookings = [], totalDuration, serviceDurations = new Map() } = context;
+  return providers.flatMap((provider) =>
+    getProviderSlots({
+      provider,
+      bookings,
+      date,
+      duration: totalDuration,
+      now,
+      serviceDurations,
+    }).map((time) => ({ slot: time, time, providerId: String(provider._id), available: true }))
+  ).sort((a, b) => parseTime(a.time) - parseTime(b.time) || a.providerId.localeCompare(b.providerId));
+}
+
+exports.getAvailability = asyncHandler(async (req, res) => {
+  const context = await getAvailabilityContext(req.query);
+  const slots = slotsByProvider(context, req.query.date);
+  return ok(res, {
+    date: req.query.date,
+    serviceMode: context.serviceMode,
+    serviceIds: context.items.map((item) => String(item.service._id)),
+    duration: context.totalDuration,
+    amount: context.totalAmount,
+    currency: context.items[0]?.service.currency || 'INR',
+    slots,
+    available: slots.length > 0,
+    reason: slots.length ? null : 'No provider is available for the selected services, date, and location.',
+  }, 'Availability checked');
+});
+
 exports.createBooking = asyncHandler(async (req, res) => {
   const {
-    service, stylist, date, time, amount, address, notes,
+    service, services, serviceItems, stylist, date, time, address, notes,
     serviceMode, homeAddress, paymentMode,
     userLat, userLng,  // customer GPS from mobile app
   } = req.body;
-  const bookingAmount = Number(amount);
-  let freeTestProviderUsers = null;
-  if (
-    !service || !date || !time || amount === undefined || amount === null || amount === '' ||
-    !Number.isFinite(bookingAmount) || bookingAmount < 0
-  ) {
-    throw ApiError.badRequest('service, date, time and a valid non-negative amount are required');
+  const selectedServiceMode = serviceMode || 'salon';
+  const groupedItems = services ?? serviceItems;
+  const groupedRequest = Array.isArray(groupedItems) ||
+    (typeof groupedItems === 'string' && groupedItems.trim().startsWith('['));
+  const requestedItems = groupedRequest
+    ? requestedServiceItems(groupedItems)
+    : requestedServiceItems(service);
+  const selection = await getSelectedServices(requestedItems);
+  const eligibleTestProviderUsers = getEligibleTestProviderUsers(selection.items);
+  const primaryService = selection.items[0].service;
+  const bookingAmount = selection.totalAmount;
+  const requestedTime = parseTime(time);
+  if (!parseDate(date) || requestedTime === null) {
+    throw ApiError.badRequest('A valid date (YYYY-MM-DD) and time are required.');
   }
-  if (bookingAmount === 0) {
-    const freeTestService = await Service.findOne({
-      _id: service,
-      tags: 'free-test-booking',
-      status: 'active',
-      isActive: true,
-      isPublished: { $ne: false },
-    }).select('_id provider +testProviderUsers').lean();
-    if (!freeTestService) {
-      throw ApiError.badRequest('Zero-total bookings are only available for the active free test service.');
-    }
-    freeTestProviderUsers = Array.isArray(freeTestService.testProviderUsers) && freeTestService.testProviderUsers.length
-      ? freeTestService.testProviderUsers.map(String)
-      : freeTestService.provider ? [String(freeTestService.provider)] : [];
+  if (!['home', 'salon'].includes(selectedServiceMode)) {
+    throw ApiError.badRequest('serviceMode must be home or salon.');
   }
 
-  const selectedServiceMode = serviceMode || 'salon';
-  let coverageAreas = [];
-  const coverageEnabled = selectedServiceMode === 'home' ? await isCoverageEnabled() : false;
+  const requestFingerprint = groupedRequest
+    ? getRequestFingerprint({
+        userId: req.user._id,
+        items: selection.items,
+        date,
+        time: requestedTime,
+        serviceMode: selectedServiceMode,
+        body: req.body,
+      })
+    : undefined;
+  if (groupedRequest) {
+    const duplicate = await Booking.findOne({
+      user: req.user._id,
+      requestFingerprint,
+      status: { $in: ACTIVE_BOOKING_STATUSES },
+    })
+      .populate('service', 'name price image images duration category')
+      .populate('services.service', 'name price image images duration category')
+      .populate('provider', 'displayName avatar');
+    if (duplicate) return ok(res, duplicate, 'This booking has already been submitted');
+  }
+
+  let availabilityContext = null;
+  let chosenProvider = null;
+  const bookingId = groupedRequest ? new mongoose.Types.ObjectId() : undefined;
+  if (groupedRequest) {
+    availabilityContext = await getAvailabilityContext({
+      date,
+      serviceItems: groupedItems,
+      serviceMode: selectedServiceMode,
+      city: req.body.city,
+      latitude: req.body.latitude ?? userLat,
+      longitude: req.body.longitude ?? userLng,
+      providerId: req.body.providerId,
+    });
+    const matchingSlots = slotsByProvider(availabilityContext, date)
+      .filter((slot) => parseTime(slot.time) === requestedTime);
+    if (!matchingSlots.length) {
+      throw ApiError.conflict('That time is no longer available. Refresh availability and choose another slot.');
+    }
+    for (const slot of matchingSlots) {
+      const candidate = availabilityContext.providers.find((provider) =>
+        String(provider._id) === String(slot.providerId)
+      );
+      if (!candidate) continue;
+      const reservation = await reserveProviderTime({
+        providerId: candidate._id,
+        date,
+        bookingId,
+        requestFingerprint,
+        startMinute: requestedTime,
+        endMinute: requestedTime + selection.totalDuration,
+      });
+      if (reservation.reserved) {
+        chosenProvider = candidate;
+        break;
+      }
+      if (reservation.duplicateBookingId) {
+        const duplicate = await Booking.findById(reservation.duplicateBookingId)
+          .populate('service', 'name price image images duration category')
+          .populate('services.service', 'name price image images duration category')
+          .populate('provider', 'displayName avatar');
+        if (duplicate) return ok(res, duplicate, 'This booking has already been submitted');
+        throw ApiError.conflict('This booking request is already being processed. Refresh your bookings shortly.');
+      }
+    }
+    if (!chosenProvider) {
+      throw ApiError.conflict('That time was just booked. Refresh availability and choose another slot.');
+    }
+  }
+
+  let coverageAreas = availabilityContext?.coverageAreas || [];
+  const coverageEnabled = availabilityContext?.coverageEnabled ??
+    (selectedServiceMode === 'home' ? await isCoverageEnabled() : false);
   let homeCoordinates;
-  if (coverageEnabled && selectedServiceMode === 'home') {
+  if (groupedRequest) {
+    homeCoordinates = availabilityContext.coordinates;
+  } else if (coverageEnabled && selectedServiceMode === 'home') {
     try {
-      homeCoordinates = parseCoordinates(userLat, userLng);
+      homeCoordinates = parseCoordinates(req.body.latitude ?? userLat, req.body.longitude ?? userLng);
     } catch (_) {
       throw ApiError.badRequest('Pin your exact location on the map to check home-service availability.');
     }
@@ -61,10 +428,33 @@ exports.createBooking = asyncHandler(async (req, res) => {
     if (!coverageAreas.length) {
       throw ApiError.badRequest('Home service is not available at this location.');
     }
+  } else if ((req.body.latitude ?? userLat) != null || (req.body.longitude ?? userLng) != null) {
+    try {
+      homeCoordinates = parseCoordinates(req.body.latitude ?? userLat, req.body.longitude ?? userLng);
+    } catch (_) {
+      throw ApiError.badRequest('Provide valid latitude and longitude to check home-service availability.');
+    }
   }
 
-  const booking = await Booking.create({
-    user: req.user._id, service, stylist: stylist || null, date, time, amount: bookingAmount,
+  let booking;
+  try {
+    booking = await Booking.create({
+    ...(groupedRequest ? { _id: bookingId, requestFingerprint } : {}),
+    user: req.user._id,
+    service: primaryService._id,
+    services: groupedRequest
+      ? selection.items.map((item) => ({
+          service: item.service._id,
+          quantity: item.quantity,
+          unitPrice: item.unitPrice,
+          duration: item.duration,
+        }))
+      : undefined,
+    provider: chosenProvider?._id || null,
+    stylist: stylist || null,
+    date,
+    time,
+    amount: bookingAmount,
     address: homeAddress || address,
     homeAddress: homeAddress || undefined,
     notes,
@@ -72,30 +462,51 @@ exports.createBooking = asyncHandler(async (req, res) => {
     paymentMode: paymentMode || 'pay_at_salon',
     userLocation: homeCoordinates
       ? { type: 'Point', coordinates: [homeCoordinates.longitude, homeCoordinates.latitude] }
-      : ((userLat && userLng)
-        ? { type: 'Point', coordinates: [parseFloat(userLng), parseFloat(userLat)] }
-        : undefined),
-  });
+      : ((req.body.latitude ?? userLat) != null && (req.body.longitude ?? userLng) != null)
+        ? { type: 'Point', coordinates: [Number(req.body.longitude ?? userLng), Number(req.body.latitude ?? userLat)] }
+        : undefined,
+    });
+  } catch (error) {
+    if (chosenProvider) {
+      await releaseProviderTime(chosenProvider._id, date, bookingId).catch(() => {});
+    }
+    throw error;
+  }
   await booking.populate([
     { path: 'service', select: 'name price image images duration category' },
+    { path: 'services.service', select: 'name price image images duration category' },
+    { path: 'provider', select: 'displayName avatar' },
     { path: 'stylist', select: 'name profileImage' },
   ]);
 
   try {
-    await Notif.bookingReceived(req.user._id, { bookingId: booking._id.toString(), serviceName: booking.service?.name || 'your service', date, time });
+    await Notif.bookingReceived(req.user._id, {
+      bookingId: booking._id.toString(),
+      serviceName: groupedRequest
+        ? selection.items.map((item) => item.service.name).join(', ')
+        : booking.service?.name || 'your service',
+      date,
+      time,
+    });
   } catch (e) { logger.warn('[Booking] User notification failed:', e.message); }
 
   // ── Nearest-provider matching ───────────────────────────────────────────
   try {
     let providers;
-    const coverageFilter = coverageEnabled && selectedServiceMode === 'home'
+    const coverageFilter = groupedRequest && chosenProvider
+      ? { _id: chosenProvider._id }
+      : coverageEnabled && selectedServiceMode === 'home'
       ? { serviceAreas: { $in: coverageAreas.map((area) => area._id) } }
       : {};
-    const testProviderFilter = freeTestProviderUsers === null
+    const testProviderFilter = eligibleTestProviderUsers === null
       ? {}
-      : { user: { $in: freeTestProviderUsers } };
-    if (userLat && userLng) {
-      const lat = parseFloat(userLat), lng = parseFloat(userLng);
+      : { user: { $in: [...eligibleTestProviderUsers] } };
+    const locationLat = req.body.latitude ?? userLat;
+    const locationLng = req.body.longitude ?? userLng;
+    if (groupedRequest && chosenProvider) {
+      providers = [chosenProvider];
+    } else if (locationLat != null && locationLng != null) {
+      const lat = Number(locationLat), lng = Number(locationLng);
       // Try 5 km first, expand to 20 km if nobody nearby
       for (const radiusKm of [5, 20]) {
         providers = await Provider.find({
@@ -119,11 +530,13 @@ exports.createBooking = asyncHandler(async (req, res) => {
     if (providers && providers.length > 0) {
       const payload = {
         bookingId: booking._id.toString(),
-        serviceName: booking.service?.name || 'a service',
+        serviceName: groupedRequest
+          ? selection.items.map((item) => item.service.name).join(', ')
+          : booking.service?.name || 'a service',
         userFirstName: req.user.firstName || 'Customer',
         date, time,
-        userLat: userLat || null,
-        userLng: userLng || null,
+        userLat: locationLat ?? null,
+        userLng: locationLng ?? null,
       };
       await Promise.allSettled(providers.map(p => Notif.newBookingRequest(p.user, payload).catch(() => {})));
     }
@@ -142,6 +555,7 @@ exports.getUserBookings = asyncHandler(async (req, res) => {
   if (status) filter.status = status;
   const bookings = await Booking.find(filter)
     .populate('service', 'name price image images duration category')
+    .populate('services.service', 'name price image images duration category')
     .populate('stylist', 'name profileImage rating')
     .populate('provider', 'displayName avatar rating')
     .sort({ createdAt: -1 }).limit(+limit).skip((+page - 1) * +limit);
@@ -171,24 +585,29 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
       })
       .map((service) => service._id);
     const pendingPoolFilter = { provider: null, status: 'pending' };
-    const pendingFilters = [];
-    if (testServiceIds.length) {
-      pendingFilters.push({ ...pendingPoolFilter, service: { $nin: testServiceIds } });
-    } else {
-      pendingFilters.push(pendingPoolFilter);
-    }
+    const pendingFilters = testServiceIds.length
+      ? [{ ...pendingPoolFilter, service: { $nin: testServiceIds } }]
+      : [pendingPoolFilter];
     if (eligibleTestServiceIds.length) {
       pendingFilters.push({
-        provider: null,
-        status: 'pending',
+        ...pendingPoolFilter,
         service: { $in: eligibleTestServiceIds },
       });
     }
-    filter = { $or: [{ provider: provider._id }, ...pendingFilters] };
+    filter = {
+      $or: [
+        { provider: provider._id },
+        ...pendingFilters.map((pendingFilter) => ({
+          ...pendingFilter,
+          declinedBy: { $ne: provider._id },
+        })),
+      ],
+    };
   }
   const bookings = await Booking.find(filter)
     .populate('user', 'firstName lastName phone avatar')
     .populate('service', 'name price image duration category')
+    .populate('services.service', 'name price image duration category')
     .populate('provider', 'displayName avatar')
     .select('+homeAddress +userLocation +address +serviceMode +notes')
     .sort({ createdAt: -1 }).limit(50);
@@ -241,15 +660,43 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
     }
   }
 
+  const duration = await getPersistedBookingDuration(pendingBooking);
+  const interval = assertBookableInterval(pendingBooking.date, pendingBooking.time, duration);
+  const slotReservation = await reserveProviderTime({
+    providerId: provider._id,
+    date: pendingBooking.date,
+    bookingId: pendingBooking._id,
+    requestFingerprint: pendingBooking.requestFingerprint,
+    ...interval,
+  });
+  if (!slotReservation.reserved) {
+    throw ApiError.conflict('This provider already has a booking that overlaps this time.');
+  }
+
   const booking = await Booking.findOneAndUpdate(
-    { _id: req.params.id, status: 'pending', $or: [{ provider: null }, { provider: provider._id }] },
+    {
+      _id: req.params.id,
+      status: 'pending',
+      declinedBy: { $ne: provider._id },
+      $or: [{ provider: null }, { provider: provider._id }],
+    },
     { provider: provider._id, status: 'confirmed' }, { new: true }
   ).populate('user', 'firstName lastName phone')
    .populate('service', 'name price duration image')
+   .populate('services.service', 'name price duration image')
    .populate('provider', 'displayName avatar');
-  if (!booking) throw ApiError.notFound('Booking not found, already assigned, or not pending');
+  if (!booking) {
+    if (!slotReservation.existing) {
+      await releaseProviderTime(provider._id, pendingBooking.date, pendingBooking._id).catch(() => {});
+    }
+    throw ApiError.notFound('Booking not found, already assigned, or not pending');
+  }
   try {
-    await Notif.bookingConfirmed(booking.user._id, { bookingId: booking._id.toString(), serviceName: booking.service?.name || 'your service', date: booking.date });
+    await Notif.bookingConfirmed(booking.user._id, {
+      bookingId: booking._id.toString(),
+      serviceName: bookingServiceName(booking),
+      date: booking.date,
+    });
   } catch (_) {}
   return ok(res, booking, 'Booking accepted');
 });
@@ -326,11 +773,17 @@ exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
     : { $in: expectedStatuses };
   const booking = await Booking.findOneAndUpdate(
     { _id: req.params.id, provider: provider._id, status: expectedStatusFilter }, { status }, { new: true }
-  ).populate('user', 'firstName lastName phone').populate('service', 'name price');
+  ).populate('user', 'firstName lastName phone')
+   .populate('service', 'name price')
+   .populate('services.service', 'name price duration');
   if (!booking) throw ApiError.conflict('Booking status changed. Refresh and try again.');
 
   if (status === 'completed') {
-    Notif.serviceCompleted(booking.user._id, { bookingId: booking._id, serviceName: booking.service?.name || 'your service' }).catch(() => {});
+    await releaseProviderTimeSafely(provider._id, currentBooking.date, currentBooking._id);
+    Notif.serviceCompleted(booking.user._id, {
+      bookingId: booking._id,
+      serviceName: bookingServiceName(booking),
+    }).catch(() => {});
     if (booking.amount > 0) {
       loyalty.earnFromBooking(booking.user._id, booking._id, booking.amount, 'basic')
         .catch((err) => logger.warn('[Loyalty] earn failed:', err.message));
@@ -353,10 +806,41 @@ exports.assignProvider = asyncHandler(async (req, res) => {
   if (!providerId) throw ApiError.badRequest('providerId is required');
   const provider = await Provider.findById(providerId);
   if (!provider) throw ApiError.notFound('Provider not found');
-  const booking = await Booking.findByIdAndUpdate(
-    req.params.id, { provider: providerId, status: 'confirmed' }, { new: true }
-  ).populate('user', 'firstName lastName phone').populate('service', 'name price').populate('provider', 'displayName avatar');
-  if (!booking) throw ApiError.notFound('Booking not found');
+  const pendingBooking = await Booking.findById(req.params.id);
+  if (!pendingBooking) throw ApiError.notFound('Booking not found');
+  if (!['pending', 'confirmed'].includes(pendingBooking.status)) {
+    throw ApiError.conflict('Only pending or confirmed bookings can be assigned.');
+  }
+  const duration = await getPersistedBookingDuration(pendingBooking);
+  const interval = assertBookableInterval(pendingBooking.date, pendingBooking.time, duration);
+  const slotReservation = await reserveProviderTime({
+    providerId: provider._id,
+    date: pendingBooking.date,
+    bookingId: pendingBooking._id,
+    requestFingerprint: pendingBooking.requestFingerprint,
+    ...interval,
+  });
+  if (!slotReservation.reserved) {
+    throw ApiError.conflict('This provider already has a booking that overlaps this time.');
+  }
+  const booking = await Booking.findOneAndUpdate(
+    { _id: pendingBooking._id, provider: pendingBooking.provider || null, status: pendingBooking.status },
+    { provider: providerId, status: 'confirmed' },
+    { new: true }
+  ).populate('user', 'firstName lastName phone')
+   .populate('service', 'name price')
+   .populate('services.service', 'name price duration')
+   .populate('provider', 'displayName avatar');
+  if (!booking) {
+    if (!slotReservation.existing) {
+      await releaseProviderTime(provider._id, pendingBooking.date, pendingBooking._id).catch(() => {});
+    }
+    throw ApiError.conflict('Booking assignment changed. Refresh and try again.');
+  }
+  if (pendingBooking.provider &&
+      String(pendingBooking.provider) !== String(provider._id)) {
+    await releaseProviderTimeSafely(pendingBooking.provider, pendingBooking.date, pendingBooking._id);
+  }
   return ok(res, booking, 'Provider assigned');
 });
 
@@ -366,13 +850,32 @@ exports.rejectBooking = asyncHandler(async (req, res) => {
   const booking = await Booking.findById(req.params.id);
   if (!booking) throw ApiError.notFound('Booking not found');
   if (booking.status === 'confirmed' && booking.provider?.toString() === provider._id.toString()) {
-    booking.provider = null;
-    booking.status   = 'pending';
-    await booking.save();
-    return ok(res, booking, 'Booking released — re-queued');
+    const released = await Booking.findOneAndUpdate(
+      { _id: booking._id, provider: provider._id, status: 'confirmed' },
+      {
+        $set: { provider: null, status: 'pending' },
+        $addToSet: { declinedBy: provider._id },
+      },
+      { new: true }
+    );
+    if (!released) throw ApiError.conflict('Booking status changed. Refresh and try again.');
+    await releaseProviderTimeSafely(provider._id, booking.date, booking._id);
+    return ok(res, released, 'Booking released — re-queued');
   }
-  if (booking.status === 'pending' && !booking.provider) {
-    return ok(res, booking, 'Booking skipped');
+  if (booking.status === 'pending' &&
+      (!booking.provider || booking.provider.toString() === provider._id.toString())) {
+    const skipped = await Booking.findOneAndUpdate(
+      { _id: booking._id, provider: booking.provider || null, status: 'pending' },
+      booking.provider
+        ? { $set: { provider: null }, $addToSet: { declinedBy: provider._id } }
+        : { $addToSet: { declinedBy: provider._id } },
+      { new: true }
+    );
+    if (!skipped) throw ApiError.conflict('Booking status changed. Refresh and try again.');
+    if (booking.provider) {
+      await releaseProviderTimeSafely(provider._id, booking.date, booking._id);
+    }
+    return ok(res, skipped, 'Booking skipped');
   }
   throw ApiError.badRequest('Cannot reject this booking in its current state');
 });
@@ -385,6 +888,7 @@ exports.getAllBookings = asyncHandler(async (req, res) => {
   const bookings = await Booking.find(filter)
     .populate('user', 'firstName lastName email phone')
     .populate('service', 'name price')
+    .populate('services.service', 'name price duration')
     .populate('stylist', 'name profileImage')
     .populate('provider', 'displayName avatar')
     .sort({ createdAt: -1 }).limit(+limit).skip((+page - 1) * +limit);
@@ -397,9 +901,13 @@ exports.updateBookingStatus = asyncHandler(async (req, res) => {
   if (cancelReason) update.cancelReason = cancelReason;
   const booking = await Booking.findByIdAndUpdate(req.params.id, update, { new: true })
     .populate('service', 'name price')
+    .populate('services.service', 'name price duration')
     .populate('user', 'firstName lastName email phone')
     .populate('provider', 'displayName');
   if (!booking) throw ApiError.notFound('Booking not found');
+  if (['cancelled', 'completed'].includes(status) && booking.provider) {
+    await releaseProviderTimeSafely(booking.provider._id || booking.provider, booking.date, booking._id);
+  }
   return ok(res, booking, 'Booking status updated');
 });
 
@@ -410,8 +918,11 @@ exports.cancelBooking = asyncHandler(async (req, res) => {
   booking.status       = 'cancelled';
   booking.cancelReason = req.body.reason || 'Cancelled by user';
   await booking.save();
+  if (booking.provider) {
+    await releaseProviderTimeSafely(booking.provider._id || booking.provider, booking.date, booking._id);
+  }
   Notif.bookingCancelled(booking.user, {
-    bookingId: booking._id, serviceName: booking.service?.name || 'your service', reason: booking.cancelReason,
+    bookingId: booking._id, serviceName: bookingServiceName(booking), reason: booking.cancelReason,
   }).catch(() => {});
   return ok(res, booking, 'Booking cancelled');
 });
