@@ -97,7 +97,7 @@ test('provider booking list includes the pending pool for an active provider', a
 });
 
 test('a customer booking appears in the provider queue and can be accepted', async (t) => {
-  const provider = { _id: 'provider-id' };
+  const provider = { _id: 'provider-id', servicesOffered: [SERVICE_ID] };
   let booking;
 
   patch(Booking, 'create', async (data) => {
@@ -140,7 +140,7 @@ test('a customer booking appears in the provider queue and can be accepted', asy
     user: { _id: 'customer-id', firstName: 'Customer' },
     body: {
       service: SERVICE_ID,
-      date: '2026-12-11',
+      date: '2030-01-07',
       time: '10:00 AM',
       amount: 100,
       serviceMode: 'salon',
@@ -207,7 +207,7 @@ test('a tagged free test service can be booked at zero total for a home visit', 
     user: { _id: 'customer-id', firstName: 'Customer' },
     body: {
       service: SERVICE_ID,
-      date: '2026-12-11',
+      date: '2030-01-07',
       time: '10:00 AM',
       amount: 0,
       serviceMode: 'home',
@@ -286,7 +286,7 @@ test('zero-total bookings are rejected for services not marked as the free test 
     user: { _id: 'customer-id' },
     body: {
       service: SERVICE_ID,
-      date: '2026-12-11',
+      date: '2030-01-07',
       time: '10:00 AM',
       amount: 0,
       serviceMode: 'salon',

@@ -104,6 +104,7 @@ module.exports = {
   formatTime,
   getBookingDuration,
   getProviderSlots,
+  getTodayAndTime,
   parseDate,
   parseTime,
 };

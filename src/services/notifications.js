@@ -210,8 +210,8 @@ async function sendToInactiveUsers(daysSince, payload) {
 const Notif = {
 
   // BOOKING
-  bookingReceived: (userId, { bookingId, serviceName, date, time, userName }) =>
-    sendToUser(userId, { title: `Booking Received! 🎉`, body: `Hi ${userName || 'there'}! Your ${serviceName} booking for ${date} at ${time} is confirmed.`, data: { screen: 'Appointments', bookingId }, channel: CH.BOOKINGS, prefKey: 'booking_alerts' }),
+  bookingReceived: (userId, { bookingId, serviceName, date, time, bookingType, userName }) =>
+    sendToUser(userId, { title: `Booking Request Received`, body: `Your ${bookingType === 'instant' ? 'instant' : 'scheduled'} request for ${serviceName}${bookingType === 'instant' ? '' : ` on ${date} at ${time}`} is awaiting provider acceptance.`, data: { screen: 'Appointments', bookingId }, channel: CH.BOOKINGS, prefKey: 'booking_alerts' }),
 
   bookingConfirmed: (userId, { bookingId, serviceName, date, providerName }) =>
     sendToUser(userId, { title: `Booking Confirmed ✅`, body: `Your ${serviceName} on ${date} with ${providerName || 'a provider'} is confirmed!`, data: { screen: 'Appointments', bookingId }, channel: CH.BOOKINGS, prefKey: 'booking_alerts' }),
@@ -287,8 +287,8 @@ const Notif = {
     sendToUser(userId, { title: `Application Update`, body: `${salonName || 'Your salon'} application needs a look${reason ? `: ${reason}` : '.'} Update your details and resubmit.`, data: { screen: 'SalonPartner' }, channel: CH.PROVIDER }),
 
   // PROVIDER
-  newBookingRequest: (providerId, { bookingId, serviceName, userFirstName, date }) =>
-    sendToUser(providerId, { title: `New Booking Request 📅`, body: `${userFirstName} booked ${serviceName} on ${date}. Tap to accept.`, data: { screen: 'ProviderBookings', bookingId }, channel: CH.PROVIDER, priority: 'high', sound: 'new_order.wav', prefKey: 'provider_alerts' }),
+  newBookingRequest: (providerId, { bookingId, serviceName, userFirstName, date, time, bookingType }) =>
+    sendToUser(providerId, { title: bookingType === 'instant' ? 'New Instant Booking Request' : 'New Scheduled Booking Request', body: `${userFirstName} requested ${serviceName} for ${bookingType === 'instant' ? 'as soon as possible' : `${date} at ${time}`}. Tap to respond.`, data: { screen: 'ProviderBookings', bookingId }, channel: CH.PROVIDER, priority: 'high', sound: 'new_order.wav', prefKey: 'provider_alerts' }),
 
   providerApproved: (userId, { userName } = {}) =>
     sendToUser(userId, { title: `Welcome to GlamCos! 🎊`, body: `Hi ${userName || 'there'}! Your provider account is approved. Start accepting bookings now.`, data: { screen: 'ProviderDashboard' }, channel: CH.PROVIDER }),

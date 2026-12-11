@@ -12,7 +12,11 @@ const bookingRoutes = require('../src/routes/bookingRoutes');
 const providerController = require('../src/controllers/providerController');
 const providerRoutes = require('../src/routes/providerRoutes');
 const { Notif } = require('../src/services/notifications');
-const { getProviderSlots } = require('../src/services/bookingAvailability');
+const {
+  getProviderSlots,
+  getTodayAndTime,
+  parseDate,
+} = require('../src/services/bookingAvailability');
 const { reserveProviderTime, releaseProviderTime } = require('../src/services/bookingReservations');
 
 const SERVICE_ID = '507f1f77bcf86cd799439011';
@@ -102,15 +106,118 @@ test('availability uses serviceItems quantities and returns real provider slots 
   assert.equal(result.statusCode, 200);
   assert.equal(result.body.data.duration, 60);
   assert.equal(result.body.data.amount, 200);
-  assert.deepEqual(result.body.data.slots.map(({ time, slot, providerId }) => ({
-    time, slot, providerId,
+  assert.deepEqual(result.body.data.slots.map(({ time, slot, providerCount }) => ({
+    time, slot, providerCount,
   })), [
-    { time: '09:00 AM', slot: '09:00 AM', providerId: PROVIDER_ID },
-    { time: '09:30 AM', slot: '09:30 AM', providerId: PROVIDER_ID },
-    { time: '10:00 AM', slot: '10:00 AM', providerId: PROVIDER_ID },
-    { time: '10:30 AM', slot: '10:30 AM', providerId: PROVIDER_ID },
-    { time: '11:00 AM', slot: '11:00 AM', providerId: PROVIDER_ID },
+    { time: '09:00 AM', slot: '09:00 AM', providerCount: 1 },
+    { time: '09:30 AM', slot: '09:30 AM', providerCount: 1 },
+    { time: '10:00 AM', slot: '10:00 AM', providerCount: 1 },
+    { time: '10:30 AM', slot: '10:30 AM', providerCount: 1 },
+    { time: '11:00 AM', slot: '11:00 AM', providerCount: 1 },
   ]);
+});
+
+test('instant availability uses Kolkata today, online providers, and hides provider IDs', async (t) => {
+  const today = getTodayAndTime();
+  const weekday = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][
+    parseDate(today.date).getUTCDay()
+  ];
+  const provider = {
+    _id: PROVIDER_ID,
+    servicesOffered: [SERVICE_ID],
+    workingHours: { [weekday]: { from: '00:00', to: '23:59', off: false } },
+  };
+  let providerFilter;
+  patchAvailabilityModels(t, { providers: [provider] });
+  patch(Provider, 'find', (filter) => {
+    providerFilter = filter;
+    return query([provider]);
+  }, t);
+
+  const result = await responseHandler(bookingController.getAvailability, {
+    query: {
+      serviceId: SERVICE_ID,
+      date: '2030-01-07',
+      bookingType: 'instant',
+      serviceMode: 'home',
+    },
+  });
+
+  assert.equal(result.body.data.date, today.date);
+  assert.equal(result.body.data.bookingType, 'instant');
+  assert.equal(providerFilter.isOnline, true);
+  assert.equal(providerFilter.isAvailable, true);
+  assert.ok(result.body.data.slots.every((slot) => !Object.hasOwn(slot, 'providerId')));
+});
+
+test('instant booking rejects a client-supplied date other than today', async (t) => {
+  patch(Service, 'find', () => query([activeService()]), t);
+  await assert.rejects(responseHandler(bookingController.createBooking, {
+    user: { _id: 'customer-id', firstName: 'Customer' },
+    body: {
+      services: [{ serviceId: SERVICE_ID, quantity: 1 }],
+      bookingType: 'instant',
+      date: '2030-01-07',
+      time: '10:00 AM',
+      serviceMode: 'home',
+    },
+  }), (error) => {
+    assert.equal(error.statusCode, 409);
+    return true;
+  });
+});
+
+test('scheduled requests notify eligible providers without assigning before acceptance', async (t) => {
+  const service = activeService();
+  const providers = [
+    {
+      _id: PROVIDER_ID,
+      user: 'provider-user-1',
+      servicesOffered: [SERVICE_ID],
+      workingHours: { mon: { from: '09:00', to: '12:00', off: false } },
+    },
+    {
+      _id: '507f191e810c19729de860ec',
+      user: 'provider-user-2',
+      servicesOffered: [SERVICE_ID],
+      workingHours: { mon: { from: '09:00', to: '12:00', off: false } },
+    },
+  ];
+  const notifiedProviders = [];
+  let booking;
+  patchAvailabilityModels(t, { services: [service], providers });
+  patch(Booking, 'findOne', () => query(null), t);
+  patch(Booking, 'create', async (data) => {
+    booking = {
+      ...data,
+      populate: async function () {
+        this.service = service;
+        return this;
+      },
+    };
+    return booking;
+  }, t);
+  patch(Booking, 'countDocuments', async () => 1, t);
+  patch(Notif, 'bookingReceived', async () => {}, t);
+  patch(Notif, 'newBookingRequest', async (providerId) => {
+    notifiedProviders.push(providerId);
+  }, t);
+
+  const result = await responseHandler(bookingController.createBooking, {
+    user: { _id: 'customer-id', firstName: 'Customer' },
+    body: {
+      services: [{ serviceId: SERVICE_ID, quantity: 1 }],
+      bookingType: 'scheduled',
+      date: '2030-01-07',
+      time: '09:00 AM',
+      serviceMode: 'home',
+    },
+  });
+
+  assert.equal(result.statusCode, 201);
+  assert.equal(booking.provider, null);
+  assert.equal(booking.bookingType, 'scheduled');
+  assert.deepEqual(notifiedProviders, ['provider-user-1', 'provider-user-2']);
 });
 
 test('availability blocks overlapping existing appointments and days without working hours', () => {

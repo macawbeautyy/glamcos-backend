@@ -19,6 +19,7 @@ const {
 const {
   getBookingDuration,
   getProviderSlots,
+  getTodayAndTime,
   parseDate,
   parseTime,
 } = require('../services/bookingAvailability');
@@ -155,6 +156,14 @@ function assertBookableInterval(date, time, duration) {
   return { startMinute, endMinute: startMinute + duration };
 }
 
+function assertFutureBooking(date, time) {
+  const startMinute = parseTime(time);
+  const today = getTodayAndTime();
+  if (date < today.date || (date === today.date && startMinute <= today.minutes)) {
+    throw ApiError.conflict('This appointment time has passed. Refresh availability and choose a future slot.');
+  }
+}
+
 async function releaseProviderTimeSafely(providerId, date, bookingId) {
   try {
     await releaseProviderTime(providerId, date, bookingId);
@@ -163,7 +172,7 @@ async function releaseProviderTimeSafely(providerId, date, bookingId) {
   }
 }
 
-function getRequestFingerprint({ userId, items, date, time, serviceMode, body }) {
+function getRequestFingerprint({ userId, items, date, time, serviceMode, bookingType, body }) {
   const canonical = {
     userId: String(userId),
     services: items
@@ -172,6 +181,7 @@ function getRequestFingerprint({ userId, items, date, time, serviceMode, body })
     date,
     startMinute: time,
     serviceMode,
+    bookingType,
     providerId: body.providerId ? String(body.providerId).toLowerCase() : null,
     city: String(body.city || '').trim().toLowerCase(),
     latitude: body.latitude ?? body.userLat ?? null,
@@ -185,7 +195,12 @@ function getRequestFingerprint({ userId, items, date, time, serviceMode, body })
 }
 
 async function getAvailabilityContext(input) {
-  const { date, serviceMode = 'home', city } = input;
+  const bookingType = input.bookingType || 'scheduled';
+  const date = bookingType === 'instant' ? getTodayAndTime().date : input.date;
+  const { serviceMode = 'home', city } = input;
+  if (!['instant', 'scheduled'].includes(bookingType)) {
+    throw ApiError.badRequest('bookingType must be instant or scheduled.');
+  }
   if (!parseDate(date)) throw ApiError.badRequest('date must be a valid YYYY-MM-DD date.');
   if (!['home', 'salon'].includes(serviceMode)) {
     throw ApiError.badRequest('serviceMode must be home or salon.');
@@ -225,13 +240,17 @@ async function getAvailabilityContext(input) {
     status: { $in: ['active', 'approved'] },
     servicesOffered: { $all: selection.items.map((item) => item.service._id) },
   };
+  if (bookingType === 'instant') {
+    providerFilter.isOnline = true;
+    providerFilter.isAvailable = true;
+  }
   if (eligibleTestProviderUsers) {
     providerFilter.user = { $in: [...eligibleTestProviderUsers] };
   }
   if (coverageEnabled) {
     if (!coordinates) throw ApiError.badRequest('Pin your exact location to check home-service availability.');
     if (!coverageAreas.length) {
-      return { ...selection, serviceMode, city, coverageEnabled, coordinates, coverageAreas, providers: [] };
+      return { ...selection, date, bookingType, serviceMode, city, coverageEnabled, coordinates, coverageAreas, providers: [] };
     }
     providerFilter.serviceAreas = { $in: coverageAreas.map((area) => area._id) };
   }
@@ -247,7 +266,7 @@ async function getAvailabilityContext(input) {
     .sort({ _id: 1 })
     .lean();
   if (!providers.length) {
-    return { ...selection, serviceMode, city, coverageEnabled, coordinates, coverageAreas, providers: [] };
+    return { ...selection, date, bookingType, serviceMode, city, coverageEnabled, coordinates, coverageAreas, providers: [] };
   }
 
   const bookings = await Booking.find({
@@ -275,6 +294,8 @@ async function getAvailabilityContext(input) {
 
   return {
     ...selection,
+    date,
+    bookingType,
     serviceMode,
     city,
     coverageEnabled,
@@ -300,11 +321,22 @@ function slotsByProvider(context, date, now = new Date()) {
   ).sort((a, b) => parseTime(a.time) - parseTime(b.time) || a.providerId.localeCompare(b.providerId));
 }
 
+function uniqueSlotsByTime(context, date) {
+  const providersByTime = new Map();
+  for (const slot of slotsByProvider(context, date)) {
+    providersByTime.set(slot.time, (providersByTime.get(slot.time) || 0) + 1);
+  }
+  return [...providersByTime]
+    .sort(([timeA], [timeB]) => parseTime(timeA) - parseTime(timeB))
+    .map(([time, providerCount]) => ({ slot: time, time, providerCount, available: true }));
+}
+
 exports.getAvailability = asyncHandler(async (req, res) => {
   const context = await getAvailabilityContext(req.query);
-  const slots = slotsByProvider(context, req.query.date);
+  const slots = uniqueSlotsByTime(context, context.date);
   return ok(res, {
-    date: req.query.date,
+    date: context.date,
+    bookingType: context.bookingType,
     serviceMode: context.serviceMode,
     serviceIds: context.items.map((item) => String(item.service._id)),
     duration: context.totalDuration,
@@ -319,10 +351,12 @@ exports.getAvailability = asyncHandler(async (req, res) => {
 exports.createBooking = asyncHandler(async (req, res) => {
   const {
     service, services, serviceItems, stylist, date, time, address, notes,
-    serviceMode, homeAddress, paymentMode,
+    serviceMode, bookingType, homeAddress, paymentMode,
     userLat, userLng,  // customer GPS from mobile app
   } = req.body;
   const selectedServiceMode = serviceMode || 'salon';
+  const selectedBookingType = bookingType || 'scheduled';
+  const bookingDate = selectedBookingType === 'instant' ? getTodayAndTime().date : date;
   const groupedItems = services ?? serviceItems;
   const groupedRequest = Array.isArray(groupedItems) ||
     (typeof groupedItems === 'string' && groupedItems.trim().startsWith('['));
@@ -334,9 +368,16 @@ exports.createBooking = asyncHandler(async (req, res) => {
   const primaryService = selection.items[0].service;
   const bookingAmount = selection.totalAmount;
   const requestedTime = parseTime(time);
-  if (!parseDate(date) || requestedTime === null) {
+  if (!['instant', 'scheduled'].includes(selectedBookingType)) {
+    throw ApiError.badRequest('bookingType must be instant or scheduled.');
+  }
+  if (selectedBookingType === 'instant' && date && date !== bookingDate) {
+    throw ApiError.conflict('Instant bookings are only available for today. Refresh availability and try again.');
+  }
+  if (!parseDate(bookingDate) || requestedTime === null) {
     throw ApiError.badRequest('A valid date (YYYY-MM-DD) and time are required.');
   }
+  assertFutureBooking(bookingDate, time);
   if (!['home', 'salon'].includes(selectedServiceMode)) {
     throw ApiError.badRequest('serviceMode must be home or salon.');
   }
@@ -345,9 +386,10 @@ exports.createBooking = asyncHandler(async (req, res) => {
     ? getRequestFingerprint({
         userId: req.user._id,
         items: selection.items,
-        date,
+        date: bookingDate,
         time: requestedTime,
         serviceMode: selectedServiceMode,
+        bookingType: selectedBookingType,
         body: req.body,
       })
     : undefined;
@@ -365,10 +407,12 @@ exports.createBooking = asyncHandler(async (req, res) => {
 
   let availabilityContext = null;
   let chosenProvider = null;
+  let dispatchProviders = [];
   const bookingId = groupedRequest ? new mongoose.Types.ObjectId() : undefined;
   if (groupedRequest) {
     availabilityContext = await getAvailabilityContext({
-      date,
+      date: bookingDate,
+      bookingType: selectedBookingType,
       serviceItems: groupedItems,
       serviceMode: selectedServiceMode,
       city: req.body.city,
@@ -376,39 +420,47 @@ exports.createBooking = asyncHandler(async (req, res) => {
       longitude: req.body.longitude ?? userLng,
       providerId: req.body.providerId,
     });
-    const matchingSlots = slotsByProvider(availabilityContext, date)
-      .filter((slot) => parseTime(slot.time) === requestedTime);
+    const allSlots = slotsByProvider(availabilityContext, bookingDate);
+    const matchingSlots = allSlots.filter((slot) => parseTime(slot.time) === requestedTime);
     if (!matchingSlots.length) {
       throw ApiError.conflict('That time is no longer available. Refresh availability and choose another slot.');
     }
-    for (const slot of matchingSlots) {
-      const candidate = availabilityContext.providers.find((provider) =>
-        String(provider._id) === String(slot.providerId)
-      );
-      if (!candidate) continue;
-      const reservation = await reserveProviderTime({
-        providerId: candidate._id,
-        date,
-        bookingId,
-        requestFingerprint,
-        startMinute: requestedTime,
-        endMinute: requestedTime + selection.totalDuration,
-      });
-      if (reservation.reserved) {
-        chosenProvider = candidate;
-        break;
-      }
-      if (reservation.duplicateBookingId) {
-        const duplicate = await Booking.findById(reservation.duplicateBookingId)
-          .populate('service', 'name price image images duration category')
-          .populate('services.service', 'name price image images duration category')
-          .populate('provider', 'displayName avatar');
-        if (duplicate) return ok(res, duplicate, 'This booking has already been submitted');
-        throw ApiError.conflict('This booking request is already being processed. Refresh your bookings shortly.');
+    if (selectedBookingType === 'instant') {
+      const earliestTime = Math.min(...allSlots.map((slot) => parseTime(slot.time)));
+      if (requestedTime !== earliestTime) {
+        throw ApiError.conflict('The earliest instant slot has changed. Refresh availability and try again.');
       }
     }
-    if (!chosenProvider) {
-      throw ApiError.conflict('That time was just booked. Refresh availability and choose another slot.');
+    const matchingProviderIds = new Set(matchingSlots.map((slot) => slot.providerId));
+    dispatchProviders = availabilityContext.providers.filter((provider) =>
+      matchingProviderIds.has(String(provider._id))
+    );
+    if (req.body.providerId) {
+      for (const candidate of dispatchProviders) {
+        const reservation = await reserveProviderTime({
+          providerId: candidate._id,
+          date: bookingDate,
+          bookingId,
+          requestFingerprint,
+          startMinute: requestedTime,
+          endMinute: requestedTime + selection.totalDuration,
+        });
+        if (reservation.reserved) {
+          chosenProvider = candidate;
+          break;
+        }
+        if (reservation.duplicateBookingId) {
+          const duplicate = await Booking.findById(reservation.duplicateBookingId)
+            .populate('service', 'name price image images duration category')
+            .populate('services.service', 'name price image images duration category')
+            .populate('provider', 'displayName avatar');
+          if (duplicate) return ok(res, duplicate, 'This booking has already been submitted');
+          throw ApiError.conflict('This booking request is already being processed. Refresh your bookings shortly.');
+        }
+      }
+      if (!chosenProvider) {
+        throw ApiError.conflict('That time was just booked. Refresh availability and choose another slot.');
+      }
     }
   }
 
@@ -452,13 +504,14 @@ exports.createBooking = asyncHandler(async (req, res) => {
       : undefined,
     provider: chosenProvider?._id || null,
     stylist: stylist || null,
-    date,
+    date: bookingDate,
     time,
     amount: bookingAmount,
     address: homeAddress || address,
     homeAddress: homeAddress || undefined,
     notes,
     serviceMode: selectedServiceMode,
+    bookingType: selectedBookingType,
     paymentMode: paymentMode || 'pay_at_salon',
     userLocation: homeCoordinates
       ? { type: 'Point', coordinates: [homeCoordinates.longitude, homeCoordinates.latitude] }
@@ -468,7 +521,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
     });
   } catch (error) {
     if (chosenProvider) {
-      await releaseProviderTime(chosenProvider._id, date, bookingId).catch(() => {});
+      await releaseProviderTime(chosenProvider._id, bookingDate, bookingId).catch(() => {});
     }
     throw error;
   }
@@ -485,8 +538,9 @@ exports.createBooking = asyncHandler(async (req, res) => {
       serviceName: groupedRequest
         ? selection.items.map((item) => item.service.name).join(', ')
         : booking.service?.name || 'your service',
-      date,
+      date: bookingDate,
       time,
+      bookingType: selectedBookingType,
     });
   } catch (e) { logger.warn('[Booking] User notification failed:', e.message); }
 
@@ -503,8 +557,8 @@ exports.createBooking = asyncHandler(async (req, res) => {
       : { user: { $in: [...eligibleTestProviderUsers] } };
     const locationLat = req.body.latitude ?? userLat;
     const locationLng = req.body.longitude ?? userLng;
-    if (groupedRequest && chosenProvider) {
-      providers = [chosenProvider];
+    if (groupedRequest) {
+      providers = dispatchProviders;
     } else if (locationLat != null && locationLng != null) {
       const lat = Number(locationLat), lng = Number(locationLng);
       // Try 5 km first, expand to 20 km if nobody nearby
@@ -534,7 +588,8 @@ exports.createBooking = asyncHandler(async (req, res) => {
           ? selection.items.map((item) => item.service.name).join(', ')
           : booking.service?.name || 'a service',
         userFirstName: req.user.firstName || 'Customer',
-        date, time,
+        date: bookingDate, time,
+        bookingType: selectedBookingType,
         userLat: locationLat ?? null,
         userLng: locationLng ?? null,
       };
@@ -546,7 +601,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
   if (prevCount === 0) {
     loyalty.earnBonus(req.user._id, 'first_booking', booking._id).catch((e) => logger.warn('[Loyalty] first_booking bonus failed:', e.message));
   }
-  return created(res, booking, 'Booking confirmed');
+  return created(res, booking, 'Booking request sent');
 });
 
 exports.getUserBookings = asyncHandler(async (req, res) => {
@@ -645,6 +700,18 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
       throw ApiError.forbidden('This free test booking is only available to the selected providers.');
     }
   }
+  const offeredServices = new Set((provider.servicesOffered || []).map(String));
+  const requestedServiceIds = (pendingBooking.services || [])
+    .map((item) => item.service?._id || item.service)
+    .filter(Boolean)
+    .map(String);
+  if (!requestedServiceIds.length && pendingBooking.service) {
+    requestedServiceIds.push(String(pendingBooking.service._id || pendingBooking.service));
+  }
+  if (!requestedServiceIds.every((serviceId) => offeredServices.has(serviceId))) {
+    throw ApiError.forbidden('You are not assigned to provide every service in this booking.');
+  }
+  assertFutureBooking(pendingBooking.date, pendingBooking.time);
   if (pendingBooking.serviceMode === 'home' && await isCoverageEnabled()) {
     const coordinates = pendingBooking.userLocation?.coordinates;
     if (!Array.isArray(coordinates) || coordinates.length !== 2 ||

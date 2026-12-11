@@ -343,7 +343,7 @@ test('home booking requires coverage, saves the pinned location, and filters pro
     user: { _id: 'user-id', firstName: 'A' },
     body: {
       service: serviceId,
-      date: '2026-12-10',
+      date: '2030-01-07',
       time: '10:00',
       amount: 100,
       serviceMode: 'home',
@@ -379,7 +379,7 @@ test('salon bookings do not depend on home-service coverage configuration', asyn
 
   const result = await responseHandler(bookingController.createBooking, {
     user: { _id: 'user-id', firstName: 'A' },
-    body: { service: serviceId, date: '2026-12-10', time: '10:00', amount: 100 },
+    body: { service: serviceId, date: '2030-01-07', time: '10:00', amount: 100 },
   });
 
   assert.equal(result.statusCode, 201);
@@ -391,7 +391,7 @@ test('salon bookings do not depend on home-service coverage configuration', asyn
 
 test('provider acceptance revalidates current area membership for home bookings', async (t) => {
   setCoverageMocks(t, true);
-  const provider = { _id: 'provider-id', serviceAreas: [zoneId] };
+  const provider = { _id: 'provider-id', serviceAreas: [zoneId], servicesOffered: [serviceId] };
   const pending = {
     _id: 'booking-id',
     status: 'pending',
@@ -445,7 +445,7 @@ test('home booking creation rejects locations outside coverage before persisting
     user: { _id: 'user-id' },
     body: {
       service: serviceId,
-      date: '2026-12-10',
+      date: '2030-01-07',
       time: '10:00',
       amount: 100,
       serviceMode: 'home',

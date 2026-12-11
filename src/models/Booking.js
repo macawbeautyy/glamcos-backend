@@ -29,6 +29,7 @@ const BookingSchema = new mongoose.Schema({
   notes:       { type: String },
   // Service mode: 'salon' (user visits) | 'home' (provider visits)
   serviceMode: { type: String, enum: ['salon', 'home'], default: 'salon' },
+  bookingType: { type: String, enum: ['instant', 'scheduled'], default: 'scheduled' },
   status: {
     type: String,
     // reached = provider arrived at user location (verified by GPS proximity)
