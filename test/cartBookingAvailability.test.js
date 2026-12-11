@@ -382,13 +382,16 @@ test('booking dispatch expands by timed radius waves and never notifies a provid
   assert.equal(updates[1].update.$set.dispatchStage, 2);
 });
 
-test('free test dispatch uses its explicit provider allowlist without requiring servicesOffered', async (t) => {
-  const provider = { _id: PROVIDER_ID, user: 'selected-provider-user' };
+test('free test dispatch reaches every nearby active provider without service assignments', async (t) => {
+  const providers = [
+    { _id: PROVIDER_ID, user: 'provider-user-1' },
+    { _id: 'provider-record-2', user: 'provider-user-2' },
+  ];
   let providerFilter;
   const notified = [];
   patch(Provider, 'find', (filter) => {
     providerFilter = filter;
-    return query([provider]);
+    return query(providers);
   }, t);
   patch(Booking, 'updateOne', async () => ({ matchedCount: 1 }), t);
   patch(Notif, 'newBookingRequest', async (user) => { notified.push(user); }, t);
@@ -401,14 +404,12 @@ test('free test dispatch uses its explicit provider allowlist without requiring 
     status: 'pending',
     provider: null,
     userLocation: { coordinates: [-79.5, 43.5] },
-  }, { bookingId: 'free-test-booking-id' }, {
-    eligibleProviderUsers: ['selected-provider-user'],
-  });
+  }, { bookingId: 'free-test-booking-id' });
 
   assert.equal(providerFilter.servicesOffered, undefined);
-  assert.deepEqual(providerFilter.user, { $in: ['selected-provider-user'] });
-  assert.equal(result.notified, 1);
-  assert.deepEqual(notified, ['selected-provider-user']);
+  assert.equal(providerFilter.user, undefined);
+  assert.equal(result.notified, 2);
+  assert.deepEqual(notified, providers.map((provider) => provider.user));
 });
 
 test('grouped booking persists a server-priced snapshot and selected provider', async (t) => {

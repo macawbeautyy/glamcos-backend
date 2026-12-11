@@ -66,22 +66,6 @@ function requestedServiceItems(input) {
   return [...quantities].map(([serviceId, quantity]) => ({ serviceId, quantity }));
 }
 
-function getEligibleTestProviderUsers(items) {
-  const testServices = items
-    .map((item) => item.service)
-    .filter((service) => service.tags?.includes(FREE_TEST_TAG));
-  if (!testServices.length) return null;
-
-  return testServices
-    .map((service) => {
-      const users = Array.isArray(service.testProviderUsers)
-        ? service.testProviderUsers.map(String)
-        : [];
-      return new Set(users.length ? users : service.provider ? [String(service.provider)] : []);
-    })
-    .reduce((eligible, current) => new Set([...eligible].filter((userId) => current.has(userId))));
-}
-
 async function getSelectedServices(items) {
   const services = await Service.find({
     _id: { $in: items.map((item) => item.serviceId) },
@@ -89,7 +73,7 @@ async function getSelectedServices(items) {
     isActive: { $ne: false },
     isAvailable: { $ne: false },
     isPublished: { $ne: false },
-  }).select('+testProviderUsers').lean();
+  }).lean();
   const byId = new Map(services.map((service) => [String(service._id), service]));
   if (byId.size !== items.length) {
     throw ApiError.badRequest('One or more selected services are no longer available.');
@@ -210,7 +194,7 @@ async function getAvailabilityContext(input) {
     input.serviceItems ?? input.services ?? input.serviceIds ?? input.serviceId ?? input.service
   );
   const selection = await getSelectedServices(items);
-  const eligibleTestProviderUsers = getEligibleTestProviderUsers(selection.items);
+  const isFreeTestBooking = selection.items.some((item) => item.service.tags?.includes(FREE_TEST_TAG));
   validateCity(selection.items, city);
 
   for (const { service } of selection.items) {
@@ -252,16 +236,14 @@ async function getAvailabilityContext(input) {
     };
   }
 
-  const providerFilter = {
-    status: { $in: ['active', 'approved'] },
-    servicesOffered: { $all: selection.items.map((item) => item.service._id) },
-  };
+  const providerServiceIds = selection.items
+    .filter((item) => !item.service.tags?.includes(FREE_TEST_TAG))
+    .map((item) => item.service._id);
+  const providerFilter = { status: { $in: ['active', 'approved'] } };
+  if (providerServiceIds.length) providerFilter.servicesOffered = { $all: providerServiceIds };
   if (bookingType === 'instant') {
     providerFilter.isOnline = true;
     providerFilter.isAvailable = true;
-  }
-  if (eligibleTestProviderUsers) {
-    providerFilter.user = { $in: [...eligibleTestProviderUsers] };
   }
   if (coverageEnabled) {
     if (!coordinates) throw ApiError.badRequest('Pin your exact location to check home-service availability.');
@@ -280,7 +262,7 @@ async function getAvailabilityContext(input) {
       },
     };
   }
-  if (input.providerId) {
+  if (input.providerId && !isFreeTestBooking) {
     if (!/^[a-f\d]{24}$/i.test(String(input.providerId))) {
       throw ApiError.badRequest('providerId must be a valid provider ID.');
     }
@@ -390,7 +372,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
     ? requestedServiceItems(groupedItems)
     : requestedServiceItems(service);
   const selection = await getSelectedServices(requestedItems);
-  const eligibleTestProviderUsers = getEligibleTestProviderUsers(selection.items);
+  const isFreeTestBooking = selection.items.some((item) => item.service.tags?.includes(FREE_TEST_TAG));
   const primaryService = selection.items[0].service;
   const bookingAmount = selection.totalAmount;
   const requestedTime = parseTime(time);
@@ -444,14 +426,14 @@ exports.createBooking = asyncHandler(async (req, res) => {
       city: req.body.city,
       latitude: req.body.latitude ?? userLat,
       longitude: req.body.longitude ?? userLng,
-      providerId: req.body.providerId,
-      skipProviderAvailability: !req.body.providerId,
+      providerId: isFreeTestBooking ? undefined : req.body.providerId,
+      skipProviderAvailability: isFreeTestBooking || !req.body.providerId,
     });
     if (selectedServiceMode === 'home' && availabilityContext.coverageEnabled &&
         !availabilityContext.coverageAreas.length) {
       throw ApiError.badRequest('Home service is not available at this location.');
     }
-    if (req.body.providerId) {
+    if (req.body.providerId && !isFreeTestBooking) {
       const allSlots = slotsByProvider(availabilityContext, bookingDate);
       const matchingSlots = allSlots.filter((slot) => parseTime(slot.time) === requestedTime);
       if (!matchingSlots.length) {
@@ -581,9 +563,6 @@ exports.createBooking = asyncHandler(async (req, res) => {
   // ── Nearest-provider matching ───────────────────────────────────────────
   try {
     let providers = [];
-    const testProviderFilter = eligibleTestProviderUsers === null
-      ? {}
-      : { user: { $in: [...eligibleTestProviderUsers] } };
     const locationLat = req.body.latitude ?? userLat;
     const locationLng = req.body.longitude ?? userLng;
     const providerServiceIds = selection.items
@@ -609,7 +588,6 @@ exports.createBooking = asyncHandler(async (req, res) => {
       providers = [chosenProvider];
     } else if (selectedServiceMode === 'home' && booking.userLocation?.coordinates?.length === 2) {
       await dispatchBooking(booking, payload, {
-        eligibleProviderUsers: eligibleTestProviderUsers || undefined,
         eligibleServiceIds: providerServiceIds,
       });
     } else if (groupedRequest) {
@@ -618,7 +596,6 @@ exports.createBooking = asyncHandler(async (req, res) => {
         isAvailable: true,
         status: { $in: ['active', 'approved'] },
         ...providerServiceFilter,
-        ...testProviderFilter,
       }).select('user').lean();
       logger.info(`[Booking] No GPS — notifying all ${providers.length} online providers`);
     } else if (selectedServiceMode === 'home' && locationLat != null && locationLng != null) {
@@ -628,7 +605,6 @@ exports.createBooking = asyncHandler(async (req, res) => {
         isAvailable: true,
         status: 'active',
         ...providerServiceFilter,
-        ...testProviderFilter,
         location: { $near: { $geometry: { type: 'Point', coordinates: [lng, lat] }, $maxDistance: 20_000 } },
       }).select('user displayName').lean();
     } else {
@@ -637,7 +613,6 @@ exports.createBooking = asyncHandler(async (req, res) => {
         isAvailable: true,
         status: 'active',
         ...providerServiceFilter,
-        ...testProviderFilter,
       }).select('user').lean();
       logger.info(`[Booking] No GPS — notifying all ${providers.length} online providers`);
     }
@@ -683,22 +658,10 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
   }
 
   const testServices = await Service.find({ tags: FREE_TEST_TAG })
-    .select('_id provider +testProviderUsers')
+    .select('_id')
     .lean();
   const testServiceIds = testServices.map((service) => service._id);
   const testServiceIdSet = new Set(testServiceIds.map(String));
-  const eligibleTestServiceIds = testServices
-    .filter((service) => {
-      const selectedUsers = Array.isArray(service.testProviderUsers)
-        ? service.testProviderUsers.map(String)
-        : [];
-      return selectedUsers.length
-        ? selectedUsers.includes(String(req.user._id))
-        : String(service.provider) === String(req.user._id);
-    })
-    .map((service) => service._id);
-  const eligibleTestServiceIdSet = new Set(eligibleTestServiceIds.map(String));
-
   const pendingBase = {
     provider: null,
     status: 'pending',
@@ -707,7 +670,7 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
   const serviceFilters = testServiceIds.length
     ? [
         { service: { $nin: testServiceIds } },
-        ...(eligibleTestServiceIds.length ? [{ service: { $in: eligibleTestServiceIds } }] : []),
+        { service: { $in: testServiceIds } },
       ]
     : [{}];
   const loadBookings = (filter, { near = false, limit = 50 } = {}) => {
@@ -764,13 +727,6 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
       if (!requestedServiceIds.length && booking.service) {
         requestedServiceIds.push(String(booking.service._id || booking.service));
       }
-      const requestedTestServiceIds = requestedServiceIds.filter((serviceId) =>
-        testServiceIdSet.has(serviceId)
-      );
-      if (!requestedTestServiceIds.every((serviceId) =>
-        eligibleTestServiceIdSet.has(serviceId)
-      )) return false;
-
       if (offeredServiceIds) {
         const standardServiceIds = requestedServiceIds.filter((serviceId) =>
           !testServiceIdSet.has(serviceId)
@@ -822,18 +778,7 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
   const freeTestServices = await Service.find({
     _id: { $in: requestedServiceIds },
     tags: FREE_TEST_TAG,
-  }).select('provider +testProviderUsers').lean();
-  for (const freeTestService of freeTestServices) {
-    const selectedUsers = Array.isArray(freeTestService.testProviderUsers)
-      ? freeTestService.testProviderUsers.map(String)
-      : [];
-    const eligibleUsers = selectedUsers.length
-      ? selectedUsers
-      : freeTestService.provider ? [String(freeTestService.provider)] : [];
-    if (!eligibleUsers.includes(String(req.user._id))) {
-      throw ApiError.forbidden('This free test booking is only available to the selected providers.');
-    }
-  }
+  }).select('_id').lean();
   const offeredServices = new Set((provider.servicesOffered || []).map(String));
   const freeTestServiceIds = new Set(freeTestServices.map((service) => String(service._id)));
   const standardServiceIds = requestedServiceIds.filter((serviceId) => !freeTestServiceIds.has(serviceId));

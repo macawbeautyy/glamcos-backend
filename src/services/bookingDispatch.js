@@ -21,7 +21,6 @@ function getServiceIds(booking) {
 
 async function dispatchBooking(booking, payload, {
   eligibleProviderIds,
-  eligibleProviderUsers,
   eligibleServiceIds,
   startStage = 0,
 } = {}) {
@@ -62,10 +61,6 @@ async function dispatchBooking(booking, payload, {
       $nin: alreadyNotified,
     };
   }
-  if (eligibleProviderUsers) {
-    providerFilter.user = { $in: [...eligibleProviderUsers] };
-  }
-
   const providers = await Provider.find(providerFilter).select('user').lean();
   const providerIds = providers.map((provider) => provider._id);
 

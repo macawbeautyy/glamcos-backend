@@ -12,7 +12,7 @@ const FREE_TEST_TAG = 'free-test-booking';
 const requireActiveProviderUsers = async (providerIds) => {
   const uniqueIds = [...new Set(Array.isArray(providerIds) ? providerIds.map(String) : [])];
   if (!uniqueIds.length || uniqueIds.some((providerId) => !mongoose.Types.ObjectId.isValid(providerId))) {
-    throw ApiError.badRequest('Select at least one active provider for the free test service');
+    throw ApiError.badRequest('Select a valid active provider.');
   }
 
   const providers = await Provider.find({
@@ -20,7 +20,7 @@ const requireActiveProviderUsers = async (providerIds) => {
     status: { $in: ['active', 'approved'] },
   }).select('user').lean();
   if (providers.length !== uniqueIds.length) {
-    throw ApiError.badRequest('Every selected account must have an active provider profile');
+    throw ApiError.badRequest('Every selected account must have an active provider profile.');
   }
 
   return uniqueIds;
@@ -56,11 +56,9 @@ async function validateRecommendedAddOns(input, serviceId) {
  */
 const getAllServicesAdmin = asyncHandler(async (req, res) => {
   const services = await Service.find()
-    .select('+testProviderUsers')
     .sort('-createdAt')
     .populate('category', 'name slug icon')
     .populate('provider', 'firstName lastName email')
-    .populate('testProviderUsers', 'firstName lastName email')
     .populate('recommendedAddOns', 'name price duration thumbnail images status isAvailable isPublished')
 
   return ApiResponse.success(res, {
@@ -106,32 +104,24 @@ const getPendingServices = asyncHandler(async (req, res) => {
 const createServiceAsAdmin = asyncHandler(async (req, res) => {
   const {
     name, description, category, price, duration,
-    thumbnail, image, tags, serviceArea, provider: requestedProvider, providerIds, recommendedAddOns,
+    thumbnail, image, tags, serviceArea, recommendedAddOns,
   } = req.body;
 
   // Validate category
   const cat = await Category.findById(category);
   if (!cat) throw ApiError.badRequest('Category does not exist');
 
-  const isFreeTestService = Array.isArray(tags) && tags.includes(FREE_TEST_TAG);
-  const testProviderUsers = isFreeTestService
-    ? await requireActiveProviderUsers(
-      Array.isArray(providerIds) ? providerIds : requestedProvider ? [requestedProvider] : []
-    )
-    : [];
-  const provider = isFreeTestService ? testProviderUsers[0] : req.user.id;
-
   const service = await Service.create({
     name,
     description:  description || `${name} service provided by GlamCos.`,
     category,
-    provider,
+    provider:     req.user.id,
     price:        Number(price),
     duration:     Number(duration) || 60,
     thumbnail:    thumbnail || image || '',
     images:       image ? [image] : [],
     tags:         tags || [],
-    testProviderUsers,
+    testProviderUsers: Array.isArray(tags) && tags.includes(FREE_TEST_TAG) ? [] : undefined,
     serviceArea:  serviceArea || 'flexible',
     recommendedAddOns: recommendedAddOns === undefined
       ? []
@@ -161,7 +151,7 @@ const updateServiceAsAdmin = asyncHandler(async (req, res) => {
   const {
     name, description, category, price, duration,
     thumbnail, image, tags, serviceArea, isActive, isFeatured,
-    provider: requestedProvider, providerIds, recommendedAddOns,
+    provider: requestedProvider, recommendedAddOns,
   } = req.body;
 
   const updateData = {};
@@ -178,11 +168,8 @@ const updateServiceAsAdmin = asyncHandler(async (req, res) => {
   if (image       !== undefined) { updateData.thumbnail = image; updateData.images = [image]; }
   if (tags        !== undefined) updateData.tags        = tags;
   if (Array.isArray(tags) && tags.includes(FREE_TEST_TAG)) {
-    const selectedIds = await requireActiveProviderUsers(
-      Array.isArray(providerIds) ? providerIds : requestedProvider ? [requestedProvider] : []
-    );
-    updateData.provider = selectedIds[0];
-    updateData.testProviderUsers = selectedIds;
+    updateData.provider = req.user.id;
+    updateData.testProviderUsers = [];
   } else {
     if (tags !== undefined) updateData.testProviderUsers = [];
     if (requestedProvider !== undefined) {
