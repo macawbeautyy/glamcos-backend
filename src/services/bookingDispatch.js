@@ -1,6 +1,8 @@
 const Booking = require('../models/Booking');
 const Provider = require('../models/Provider');
 const { Notif } = require('./notifications');
+const logger = require('../utils/logger');
+const { distanceMetres, isMissingGeoIndexError } = require('../utils/geo');
 
 const DISPATCH_RADII_KM = [1, 5, 20];
 const FREE_TEST_TAG = 'free-test-booking';
@@ -61,7 +63,28 @@ async function dispatchBooking(booking, payload, {
       $nin: alreadyNotified,
     };
   }
-  const providers = await Provider.find(providerFilter).select('user').lean();
+  let providers;
+  try {
+    providers = await Provider.find(providerFilter).select('user location').lean();
+  } catch (error) {
+    if (!isMissingGeoIndexError(error)) throw error;
+    logger.warn(`[Booking dispatch] Geo index unavailable; filtering providers by coordinates: ${error.message}`);
+    const fallbackFilter = { ...providerFilter };
+    delete fallbackFilter.location;
+    const candidates = await Provider.find(fallbackFilter).select('user location').lean();
+    providers = candidates.filter((provider) => {
+      const providerCoordinates = provider.location?.coordinates;
+      if (!Array.isArray(providerCoordinates) || providerCoordinates.length !== 2) return false;
+      const [providerLongitude, providerLatitude] = providerCoordinates.map(Number);
+      if (!Number.isFinite(providerLongitude) || !Number.isFinite(providerLatitude)) return false;
+      return distanceMetres(
+        latitude,
+        longitude,
+        providerLatitude,
+        providerLongitude
+      ) <= radiusKm * 1000;
+    });
+  }
   const providerIds = providers.map((provider) => provider._id);
 
   const update = await Booking.updateOne(

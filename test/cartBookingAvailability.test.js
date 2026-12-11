@@ -53,6 +53,13 @@ function query(value) {
   };
 }
 
+function rejectingQuery(error) {
+  return {
+    select() { return this; },
+    lean() { return Promise.reject(error); },
+  };
+}
+
 function activeService(id = SERVICE_ID, { duration = 30, price = 100 } = {}) {
   return {
     _id: id,
@@ -380,6 +387,46 @@ test('booking dispatch expands by timed radius waves and never notifies a provid
   assert.deepEqual(notified, ['provider-user-1', 'provider-user-2']);
   assert.equal(updates[0].update.$set.dispatchStage, 1);
   assert.equal(updates[1].update.$set.dispatchStage, 2);
+});
+
+test('booking dispatch falls back to coordinate filtering when the provider geo index is missing', async (t) => {
+  const nearbyProvider = {
+    _id: PROVIDER_ID,
+    user: 'nearby-provider',
+    location: { coordinates: [-79.5, 43.5] },
+  };
+  const distantProvider = {
+    _id: '507f191e810c19729de860ec',
+    user: 'distant-provider',
+    location: { coordinates: [-79.5, 43.52] },
+  };
+  const filters = [];
+  const notified = [];
+  patch(Provider, 'find', (filter) => {
+    filters.push(filter);
+    if (filter.location?.$near) {
+      const error = new Error('unable to find index for $geoNear query');
+      error.code = 291;
+      return rejectingQuery(error);
+    }
+    return query([nearbyProvider, distantProvider]);
+  }, t);
+  patch(Booking, 'updateOne', async () => ({ matchedCount: 1 }), t);
+  patch(Notif, 'newBookingRequest', async (user) => { notified.push(user); }, t);
+
+  const result = await dispatchBooking({
+    _id: 'booking-id',
+    service: SERVICE_ID,
+    services: [{ service: SERVICE_ID }],
+    status: 'pending',
+    provider: null,
+    userLocation: { coordinates: [-79.5, 43.5] },
+  }, { bookingId: 'booking-id' });
+
+  assert.equal(result.notified, 1);
+  assert.deepEqual(notified, ['nearby-provider']);
+  assert.equal(filters.length, 2);
+  assert.equal(filters[1].location, undefined);
 });
 
 test('free test dispatch reaches every nearby active provider without service assignments', async (t) => {

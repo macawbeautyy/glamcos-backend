@@ -18,11 +18,18 @@ const connectDB = async () => {
       `MongoDB Connected: ${conn.connection.host}:${conn.connection.port}/${conn.connection.name}`
     );
 
-    await Promise.all([
+    const geoIndexResults = await Promise.allSettled([
       conn.connection.collection('bookings').createIndex({ userLocation: '2dsphere' }),
       conn.connection.collection('providers').createIndex({ location: '2dsphere' }),
     ]);
-    logger.info('Provider-dispatch geospatial indexes are ready');
+    const geoIndexErrors = geoIndexResults
+      .filter((result) => result.status === 'rejected')
+      .map((result) => result.reason?.message || String(result.reason));
+    if (geoIndexErrors.length) {
+      logger.warn(`Could not ensure provider-dispatch geospatial indexes: ${geoIndexErrors.join('; ')}`);
+    } else {
+      logger.info('Provider-dispatch geospatial indexes are ready');
+    }
 
     // Fix: drop old non-sparse phone index so sparse:true takes effect
     try {

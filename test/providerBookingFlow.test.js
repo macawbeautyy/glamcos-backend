@@ -42,6 +42,17 @@ function query(value) {
   };
 }
 
+function rejectingQuery(error) {
+  return {
+    populate() { return this; },
+    select() { return this; },
+    sort() { return this; },
+    limit() { return this; },
+    lean() { return Promise.reject(error); },
+    then(resolve, reject) { return Promise.reject(error).then(resolve, reject); },
+  };
+}
+
 test('provider booking routes require an active provider profile on the shared user account', async (t) => {
   for (const [path, method] of [
     ['/provider', 'get'],
@@ -134,6 +145,43 @@ test('home requests enter the provider queue only inside the booking dispatch ra
 
   assert.ok(bookingFilters.some((filter) => filter.userLocation?.$near?.$maxDistance === 20_000));
   assert.deepEqual(result.body.data.map((booking) => booking._id), ['nearby-booking']);
+});
+
+test('provider booking queue falls back to distance filtering when the booking geo index is missing', async (t) => {
+  const provider = {
+    _id: 'provider-id',
+    location: { coordinates: [0, 0] },
+  };
+  const pending = {
+    _id: 'booking-id',
+    status: 'pending',
+    provider: null,
+    serviceMode: 'home',
+    userLocation: { coordinates: [0, 0] },
+    dispatchStage: 1,
+    dispatchRadiusKm: 1,
+  };
+  const bookingFilters = [];
+  patch(Provider, 'findOne', async () => provider, t);
+  patch(Service, 'find', () => query([]), t);
+  patch(Booking, 'find', (filter) => {
+    bookingFilters.push(filter);
+    if (filter.userLocation?.$near) {
+      const error = new Error('unable to find index for $geoNear query');
+      error.code = 291;
+      return rejectingQuery(error);
+    }
+    return query(filter.serviceMode === 'home' ? [pending] : []);
+  }, t);
+
+  const result = await responseHandler(bookingController.getProviderBookings, {
+    user: { _id: 'user-id' },
+    query: {},
+  });
+
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(result.body.data.map((booking) => booking._id), ['booking-id']);
+  assert.ok(bookingFilters.some((filter) => filter.serviceMode === 'home' && !filter.userLocation));
 });
 
 test('a customer booking appears in the provider queue and can be accepted', async (t) => {

@@ -11,6 +11,7 @@ const { dispatchBooking } = require('../services/bookingDispatch');
 const { Notif }    = require('../services/notifications');
 const loyalty      = require('../services/loyalty');
 const logger       = require('../utils/logger');
+const { distanceMetres, isMissingGeoIndexError } = require('../utils/geo');
 const FREE_TEST_TAG = 'free-test-booking';
 const {
   findCoveringAreas,
@@ -696,7 +697,7 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
       }),
     ];
     if (hasProviderLocation) {
-      queries.push(loadBookings({
+      const homeFilter = {
         ...pendingBase,
         serviceMode: 'home',
         userLocation: {
@@ -706,7 +707,15 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
           },
         },
         ...serviceFilter,
-      }, { near: true, limit: 100 }));
+      };
+      queries.push(Promise.resolve(loadBookings(homeFilter, { near: true, limit: 100 }))
+        .catch((error) => {
+          if (!isMissingGeoIndexError(error)) throw error;
+          logger.warn(`[Provider bookings] Geo index unavailable; scanning recent bookings: ${error.message}`);
+          const fallbackFilter = { ...homeFilter };
+          delete fallbackFilter.userLocation;
+          return loadBookings(fallbackFilter, { limit: 500 });
+        }));
     }
     return queries;
   });
@@ -856,19 +865,6 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
   } catch (_) {}
   return ok(res, booking, 'Booking accepted');
 });
-
-// ── Haversine distance in metres ──────────────────────────────────────────────
-function distanceMetres(lat1, lng1, lat2, lng2) {
-  const R    = 6_371_000;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLng = ((lng2 - lng1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos((lat1 * Math.PI) / 180) *
-    Math.cos((lat2 * Math.PI) / 180) *
-    Math.sin(dLng / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
 
 const REACHED_RADIUS_M = 50; // metres — provider must be within 50 m of user
 
