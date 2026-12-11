@@ -55,6 +55,7 @@ const CH = {
   ORDERS:     'orders',
   SOCIAL:     'social',
   PROVIDER:   'provider',
+  PROVIDER_ORDERS: 'provider_order_alerts_v2',
   PROMOTIONS: 'promotions',
   DEFAULT:    'default',
 };
@@ -288,7 +289,7 @@ const Notif = {
 
   // PROVIDER
   newBookingRequest: (providerId, { bookingId, serviceName, userFirstName, date, time, bookingType }) =>
-    sendToUser(providerId, { title: bookingType === 'instant' ? 'New Instant Booking Request' : 'New Scheduled Booking Request', body: `${userFirstName} requested ${serviceName} for ${bookingType === 'instant' ? 'as soon as possible' : `${date} at ${time}`}. Tap to respond.`, data: { screen: 'ProviderBookings', bookingId }, channel: CH.PROVIDER, priority: 'high', sound: 'new_order.wav', prefKey: 'provider_alerts' }),
+    sendToUser(providerId, { title: bookingType === 'instant' ? 'New Instant Booking Request' : 'New Scheduled Booking Request', body: `${userFirstName} requested ${serviceName} for ${bookingType === 'instant' ? 'as soon as possible' : `${date} at ${time}`}. Tap to respond.`, data: { screen: 'ProviderBookings', bookingId }, channel: CH.PROVIDER_ORDERS, priority: 'high', sound: 'new_order.wav', prefKey: 'provider_alerts' }),
 
   providerApproved: (userId, { userName } = {}) =>
     sendToUser(userId, { title: `Welcome to GlamCos! 🎊`, body: `Hi ${userName || 'there'}! Your provider account is approved. Start accepting bookings now.`, data: { screen: 'ProviderDashboard' }, channel: CH.PROVIDER }),
