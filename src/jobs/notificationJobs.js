@@ -24,6 +24,62 @@ const ScheduledNotification = require('../models/ScheduledNotification');
 const NotificationLog       = require('../models/NotificationLog');
 const logger                = require('../utils/logger');
 const { sendToUser, sendToUsers, sendToAllUsers, sendToProviders, sendToCity, sendToInactiveUsers, Notif } = require('../services/notifications');
+const { dispatchBooking } = require('../services/bookingDispatch');
+
+async function processBookingDispatch() {
+  try {
+    const cutoff = new Date(Date.now() - 60 * 1000);
+    const due = await Booking.find({
+      status: 'pending',
+      provider: null,
+      serviceMode: 'home',
+      dispatchStage: { $in: [1, 2] },
+      dispatchLastNotifiedAt: { $lte: cutoff },
+    })
+      .select('+notifiedProviders +userLocation')
+      .populate('user', 'firstName')
+      .populate('service', 'name')
+      .populate('services.service', 'name')
+      .limit(100)
+      .lean();
+
+    for (const booking of due) {
+      const claimTime = new Date();
+      const claimed = await Booking.findOneAndUpdate(
+        {
+          _id: booking._id,
+          status: 'pending',
+          provider: null,
+          dispatchStage: booking.dispatchStage,
+          dispatchLastNotifiedAt: booking.dispatchLastNotifiedAt,
+        },
+        { $set: { dispatchLastNotifiedAt: claimTime } },
+        { new: true }
+      );
+      if (!claimed) continue;
+
+      const serviceName = booking.services?.length
+        ? booking.services.map((item) => item.service?.name).filter(Boolean).join(', ')
+        : booking.service?.name || 'a service';
+      const coordinates = booking.userLocation?.coordinates || [];
+      await dispatchBooking({
+        ...booking,
+        dispatchLastNotifiedAt: claimTime,
+      }, {
+        bookingId: String(booking._id),
+        serviceName,
+        userFirstName: booking.user?.firstName || 'Customer',
+        date: booking.date,
+        time: booking.time,
+        bookingType: booking.bookingType,
+        userLat: coordinates[1] ?? null,
+        userLng: coordinates[0] ?? null,
+      }, { startStage: booking.dispatchStage });
+    }
+  } catch (err) {
+    logger.error('[BookingDispatch] Expansion job failed: ' + err.message);
+  }
+}
 
 // Process DB-scheduled notifications
 async function processScheduledNotifications() {
@@ -166,6 +222,10 @@ function startNotificationJobs() {
     processScheduledNotifications();
   });
 
+  cron.schedule('*/15 * * * * *', () => {
+    processBookingDispatch();
+  });
+
   // Daily 10:00 AM IST (04:30 UTC)
   cron.schedule('30 4 * * *', () => {
     logger.info('[NotifJob] Running: inactive user reminder');
@@ -178,7 +238,7 @@ function startNotificationJobs() {
     runAbandonedBookingReminder();
   }, { timezone: 'Asia/Kolkata' });
 
-  logger.info('[NotifJob] Scheduled notification jobs registered');
+  logger.info('[NotifJob] Scheduled notification and booking-dispatch jobs registered');
 }
 
 module.exports = { startNotificationJobs };

@@ -7,6 +7,7 @@ const Booking      = require('../models/Booking');
 const Provider     = require('../models/Provider');
 const Service      = require('../models/Service');
 const { reserveProviderTime, releaseProviderTime } = require('../services/bookingReservations');
+const { dispatchBooking } = require('../services/bookingDispatch');
 const { Notif }    = require('../services/notifications');
 const loyalty      = require('../services/loyalty');
 const logger       = require('../utils/logger');
@@ -252,7 +253,17 @@ async function getAvailabilityContext(input) {
     if (!coverageAreas.length) {
       return { ...selection, date, bookingType, serviceMode, city, coverageEnabled, coordinates, coverageAreas, providers: [] };
     }
-    providerFilter.serviceAreas = { $in: coverageAreas.map((area) => area._id) };
+  }
+  if (serviceMode === 'home' && coordinates) {
+    providerFilter.location = {
+      $near: {
+        $geometry: {
+          type: 'Point',
+          coordinates: [coordinates.longitude, coordinates.latitude],
+        },
+        $maxDistance: 20_000,
+      },
+    };
   }
   if (input.providerId) {
     if (!/^[a-f\d]{24}$/i.test(String(input.providerId))) {
@@ -261,10 +272,10 @@ async function getAvailabilityContext(input) {
     providerFilter._id = String(input.providerId).toLowerCase();
   }
 
-  const providers = await Provider.find(providerFilter)
-    .select('_id user servicesOffered serviceAreas workingHours')
-    .sort({ _id: 1 })
-    .lean();
+  const providerQuery = Provider.find(providerFilter)
+    .select('_id user servicesOffered workingHours');
+  if (serviceMode !== 'home' || !coordinates) providerQuery.sort({ _id: 1 });
+  const providers = await providerQuery.lean();
   if (!providers.length) {
     return { ...selection, date, bookingType, serviceMode, city, coverageEnabled, coordinates, coverageAreas, providers: [] };
   }
@@ -518,6 +529,9 @@ exports.createBooking = asyncHandler(async (req, res) => {
       : ((req.body.latitude ?? userLat) != null && (req.body.longitude ?? userLng) != null)
         ? { type: 'Point', coordinates: [Number(req.body.longitude ?? userLng), Number(req.body.latitude ?? userLat)] }
         : undefined,
+    ...(selectedServiceMode === 'home' && homeCoordinates
+      ? { dispatchStage: 0, dispatchRadiusKm: 0, dispatchLastNotifiedAt: new Date() }
+      : {}),
     });
   } catch (error) {
     if (chosenProvider) {
@@ -546,53 +560,57 @@ exports.createBooking = asyncHandler(async (req, res) => {
 
   // ── Nearest-provider matching ───────────────────────────────────────────
   try {
-    let providers;
-    const coverageFilter = groupedRequest && chosenProvider
-      ? { _id: chosenProvider._id }
-      : coverageEnabled && selectedServiceMode === 'home'
-      ? { serviceAreas: { $in: coverageAreas.map((area) => area._id) } }
-      : {};
+    let providers = [];
     const testProviderFilter = eligibleTestProviderUsers === null
       ? {}
       : { user: { $in: [...eligibleTestProviderUsers] } };
     const locationLat = req.body.latitude ?? userLat;
     const locationLng = req.body.longitude ?? userLng;
-    if (groupedRequest) {
+    const requestedServiceIds = selection.items.map((item) => item.service._id);
+    const payload = {
+      bookingId: booking._id.toString(),
+      serviceName: groupedRequest
+        ? selection.items.map((item) => item.service.name).join(', ')
+        : booking.service?.name || 'a service',
+      userFirstName: req.user.firstName || 'Customer',
+      date: bookingDate,
+      time,
+      bookingType: selectedBookingType,
+      userLat: locationLat ?? null,
+      userLng: locationLng ?? null,
+    };
+
+    if (chosenProvider) {
+      providers = [chosenProvider];
+    } else if (selectedServiceMode === 'home' && booking.userLocation?.coordinates?.length === 2) {
+      await dispatchBooking(booking, payload, {
+        eligibleProviderIds: groupedRequest ? dispatchProviders.map((provider) => provider._id) : undefined,
+        eligibleProviderUsers: eligibleTestProviderUsers || undefined,
+      });
+    } else if (groupedRequest) {
       providers = dispatchProviders;
-    } else if (locationLat != null && locationLng != null) {
+    } else if (selectedServiceMode === 'home' && locationLat != null && locationLng != null) {
       const lat = Number(locationLat), lng = Number(locationLng);
-      // Try 5 km first, expand to 20 km if nobody nearby
-      for (const radiusKm of [5, 20]) {
-        providers = await Provider.find({
-          isOnline: true, isAvailable: true, status: 'active',
-          ...coverageFilter,
-          ...testProviderFilter,
-          location: { $near: { $geometry: { type: 'Point', coordinates: [lng, lat] }, $maxDistance: radiusKm * 1000 } },
-        }).select('user displayName').lean();
-        if (providers.length > 0) {
-          logger.info(`[Booking] ${providers.length} providers within ${radiusKm}km for booking ${booking._id}`);
-          break;
-        }
-      }
+      providers = await Provider.find({
+        isOnline: true,
+        isAvailable: true,
+        status: 'active',
+        servicesOffered: { $all: requestedServiceIds },
+        ...testProviderFilter,
+        location: { $near: { $geometry: { type: 'Point', coordinates: [lng, lat] }, $maxDistance: 20_000 } },
+      }).select('user displayName').lean();
     } else {
       providers = await Provider.find({
-        isOnline: true, isAvailable: true, status: 'active', ...coverageFilter, ...testProviderFilter,
+        isOnline: true,
+        isAvailable: true,
+        status: 'active',
+        servicesOffered: { $all: requestedServiceIds },
+        ...testProviderFilter,
       }).select('user').lean();
       logger.info(`[Booking] No GPS — notifying all ${providers.length} online providers`);
     }
 
     if (providers && providers.length > 0) {
-      const payload = {
-        bookingId: booking._id.toString(),
-        serviceName: groupedRequest
-          ? selection.items.map((item) => item.service.name).join(', ')
-          : booking.service?.name || 'a service',
-        userFirstName: req.user.firstName || 'Customer',
-        date: bookingDate, time,
-        bookingType: selectedBookingType,
-        userLat: locationLat ?? null,
-        userLng: locationLng ?? null,
-      };
       await Promise.allSettled(providers.map(p => Notif.newBookingRequest(p.user, payload).catch(() => {})));
     }
   } catch (e) { logger.warn('[Booking] Provider notification failed:', e.message); }
@@ -621,51 +639,116 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
   const { status } = req.query;
   const provider = await Provider.findOne({ user: req.user._id });
   if (!provider) throw ApiError.notFound('Provider profile not found');
-  let filter;
   if (status) {
-    filter = { provider: provider._id, status };
-  } else {
-    const testServices = await Service.find({ tags: FREE_TEST_TAG })
-      .select('_id provider +testProviderUsers')
-      .lean();
-    const testServiceIds = testServices.map((service) => service._id);
-    const eligibleTestServiceIds = testServices
-      .filter((service) => {
-        const selectedUsers = Array.isArray(service.testProviderUsers)
-          ? service.testProviderUsers.map(String)
-          : [];
-        return selectedUsers.length
-          ? selectedUsers.includes(String(req.user._id))
-          : String(service.provider) === String(req.user._id);
-      })
-      .map((service) => service._id);
-    const pendingPoolFilter = { provider: null, status: 'pending' };
-    const pendingFilters = testServiceIds.length
-      ? [{ ...pendingPoolFilter, service: { $nin: testServiceIds } }]
-      : [pendingPoolFilter];
-    if (eligibleTestServiceIds.length) {
-      pendingFilters.push({
-        ...pendingPoolFilter,
-        service: { $in: eligibleTestServiceIds },
-      });
-    }
-    filter = {
-      $or: [
-        { provider: provider._id },
-        ...pendingFilters.map((pendingFilter) => ({
-          ...pendingFilter,
-          declinedBy: { $ne: provider._id },
-        })),
-      ],
-    };
+    const assignedBookings = await Booking.find({ provider: provider._id, status })
+      .populate('user', 'firstName lastName phone avatar')
+      .populate('service', 'name price image duration category')
+      .populate('services.service', 'name price image duration category')
+      .populate('provider', 'displayName avatar')
+      .select('+homeAddress +userLocation +address +serviceMode +notes')
+      .sort({ createdAt: -1 }).limit(50);
+    return ok(res, assignedBookings, 'Provider bookings fetched');
   }
-  const bookings = await Booking.find(filter)
-    .populate('user', 'firstName lastName phone avatar')
-    .populate('service', 'name price image duration category')
-    .populate('services.service', 'name price image duration category')
-    .populate('provider', 'displayName avatar')
-    .select('+homeAddress +userLocation +address +serviceMode +notes')
-    .sort({ createdAt: -1 }).limit(50);
+
+  const testServices = await Service.find({ tags: FREE_TEST_TAG })
+    .select('_id provider +testProviderUsers')
+    .lean();
+  const testServiceIds = testServices.map((service) => service._id);
+  const eligibleTestServiceIds = testServices
+    .filter((service) => {
+      const selectedUsers = Array.isArray(service.testProviderUsers)
+        ? service.testProviderUsers.map(String)
+        : [];
+      return selectedUsers.length
+        ? selectedUsers.includes(String(req.user._id))
+        : String(service.provider) === String(req.user._id);
+    })
+    .map((service) => service._id);
+
+  const pendingBase = {
+    provider: null,
+    status: 'pending',
+    declinedBy: { $ne: provider._id },
+  };
+  const serviceFilters = testServiceIds.length
+    ? [
+        { service: { $nin: testServiceIds } },
+        ...(eligibleTestServiceIds.length ? [{ service: { $in: eligibleTestServiceIds } }] : []),
+      ]
+    : [{}];
+  const loadBookings = (filter, { near = false, limit = 50 } = {}) => {
+    let query = Booking.find(filter)
+      .populate('user', 'firstName lastName phone avatar')
+      .populate('service', 'name price image duration category')
+      .populate('services.service', 'name price image duration category')
+      .populate('provider', 'displayName avatar')
+      .select('+homeAddress +userLocation +address +serviceMode +notes');
+    if (!near) query = query.sort({ createdAt: -1 });
+    return query.limit(limit).lean();
+  };
+
+  const location = provider.location?.coordinates;
+  const hasProviderLocation = Array.isArray(location) && location.length === 2 &&
+    Number.isFinite(Number(location[0])) && Number.isFinite(Number(location[1]));
+  const pendingQueries = serviceFilters.flatMap((serviceFilter) => {
+    const queries = [
+      loadBookings({
+        ...pendingBase,
+        serviceMode: { $ne: 'home' },
+        ...serviceFilter,
+      }),
+    ];
+    if (hasProviderLocation) {
+      queries.push(loadBookings({
+        ...pendingBase,
+        serviceMode: 'home',
+        userLocation: {
+          $near: {
+            $geometry: { type: 'Point', coordinates: [Number(location[0]), Number(location[1])] },
+            $maxDistance: 20_000,
+          },
+        },
+        ...serviceFilter,
+      }, { near: true, limit: 100 }));
+    }
+    return queries;
+  });
+  const [assignedBookings, ...pendingGroups] = await Promise.all([
+    loadBookings({ provider: provider._id }),
+    ...pendingQueries,
+  ]);
+  const offeredServiceIds = Array.isArray(provider.servicesOffered)
+    ? new Set(provider.servicesOffered.map(String))
+    : null;
+  const homePendingBookings = pendingGroups
+    .flat()
+    .filter((booking) => {
+      if (offeredServiceIds) {
+        const requestedServiceIds = (booking.services || [])
+          .map((item) => item.service?._id || item.service)
+          .filter(Boolean)
+          .map(String);
+        if (!requestedServiceIds.length && booking.service) {
+          requestedServiceIds.push(String(booking.service._id || booking.service));
+        }
+        if (!requestedServiceIds.every((serviceId) => offeredServiceIds.has(serviceId))) return false;
+      }
+      if (booking.serviceMode !== 'home' || !hasProviderLocation) return true;
+      if (booking.dispatchStage != null && booking.dispatchStage < 1) return false;
+      const coordinates = booking.userLocation?.coordinates;
+      if (!Array.isArray(coordinates) || coordinates.length !== 2) return false;
+      const radiusKm = Number(booking.dispatchRadiusKm) || 20;
+      const distance = distanceMetres(
+        Number(location[1]),
+        Number(location[0]),
+        Number(coordinates[1]),
+        Number(coordinates[0])
+      );
+      return distance <= radiusKm * 1000;
+    });
+  const bookings = [...assignedBookings, ...homePendingBookings]
+    .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
+    .slice(0, 50);
   return ok(res, bookings, 'Provider bookings fetched');
 });
 
@@ -712,18 +795,33 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
     throw ApiError.forbidden('You are not assigned to provide every service in this booking.');
   }
   assertFutureBooking(pendingBooking.date, pendingBooking.time);
-  if (pendingBooking.serviceMode === 'home' && await isCoverageEnabled()) {
+  if (pendingBooking.serviceMode === 'home') {
     const coordinates = pendingBooking.userLocation?.coordinates;
     if (!Array.isArray(coordinates) || coordinates.length !== 2 ||
         !Number.isFinite(coordinates[0]) || !Number.isFinite(coordinates[1])) {
       throw ApiError.badRequest('This home-service booking has no valid pinned location.');
     }
-    const activeAreas = await findCoveringAreas(coordinates[1], coordinates[0]);
-    const assignedAreaIds = new Set((provider.serviceAreas || []).map((area) =>
-      String(area._id || area)
-    ));
-    if (!activeAreas.some((area) => assignedAreaIds.has(String(area._id)))) {
-      throw ApiError.forbidden('You are not assigned to an active service area covering this booking.');
+    if (await isCoverageEnabled()) {
+      const activeAreas = await findCoveringAreas(coordinates[1], coordinates[0]);
+      if (!activeAreas.length) {
+        throw ApiError.forbidden('Home service is not available at this customer location.');
+      }
+    }
+
+    const providerCoordinates = provider.location?.coordinates;
+    if (!Array.isArray(providerCoordinates) || providerCoordinates.length !== 2 ||
+        !Number.isFinite(Number(providerCoordinates[0])) || !Number.isFinite(Number(providerCoordinates[1]))) {
+      throw ApiError.forbidden('Your current location is required to accept this home-service booking.');
+    }
+    const distance = distanceMetres(
+      Number(providerCoordinates[1]),
+      Number(providerCoordinates[0]),
+      Number(coordinates[1]),
+      Number(coordinates[0])
+    );
+    const dispatchRadiusKm = Number(pendingBooking.dispatchRadiusKm) || 20;
+    if (distance > dispatchRadiusKm * 1000) {
+      throw ApiError.forbidden(`This booking is currently dispatched within ${dispatchRadiusKm} km of the customer.`);
     }
   }
 

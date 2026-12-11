@@ -20,6 +20,14 @@ const BookingSchema = new mongoose.Schema({
     default: [],
     select: false,
   },
+  dispatchStage: { type: Number, min: 0, max: 3, default: 0 },
+  dispatchRadiusKm: { type: Number, min: 0, max: 20, default: 0 },
+  dispatchLastNotifiedAt: { type: Date },
+  notifiedProviders: {
+    type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Provider' }],
+    default: [],
+    select: false,
+  },
   stylist:  { type: mongoose.Schema.Types.ObjectId, ref: 'Stylist' },
   date:    { type: String, required: true },
   time:    { type: String, required: true },
@@ -67,5 +75,6 @@ BookingSchema.index({ user: 1, createdAt: -1 });
 BookingSchema.index({ status: 1 });
 BookingSchema.index({ provider: 1, createdAt: -1 });
 BookingSchema.index({ user: 1, requestFingerprint: 1, status: 1 });
+BookingSchema.index({ userLocation: '2dsphere' });
 
 module.exports = mongoose.model('Booking', BookingSchema);

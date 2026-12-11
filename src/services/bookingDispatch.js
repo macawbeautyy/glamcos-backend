@@ -1,0 +1,86 @@
+const Booking = require('../models/Booking');
+const Provider = require('../models/Provider');
+const { Notif } = require('./notifications');
+
+const DISPATCH_RADII_KM = [1, 5, 20];
+
+function getServiceIds(booking) {
+  const ids = (booking.services || [])
+    .map((item) => item.service?._id || item.service)
+    .filter(Boolean)
+    .map(String);
+  if (!ids.length && booking.service) ids.push(String(booking.service._id || booking.service));
+  return [...new Set(ids)];
+}
+
+async function dispatchBooking(booking, payload, {
+  eligibleProviderIds,
+  eligibleProviderUsers,
+  startStage = 0,
+} = {}) {
+  const coordinates = booking.userLocation?.coordinates;
+  if (!Array.isArray(coordinates) || coordinates.length !== 2 ||
+      !Number.isFinite(Number(coordinates[0])) || !Number.isFinite(Number(coordinates[1]))) {
+    return { stage: 0, radiusKm: 0, notified: 0 };
+  }
+
+  const serviceIds = getServiceIds(booking);
+  const alreadyNotified = (booking.notifiedProviders || []).map(String);
+  const [longitude, latitude] = coordinates.map(Number);
+
+  if (startStage >= DISPATCH_RADII_KM.length) {
+    return { stage: startStage, radiusKm: DISPATCH_RADII_KM[DISPATCH_RADII_KM.length - 1], notified: 0 };
+  }
+
+  const stageIndex = startStage;
+  const radiusKm = DISPATCH_RADII_KM[stageIndex];
+  const providerFilter = {
+    status: 'active',
+    isOnline: true,
+    isAvailable: true,
+    servicesOffered: { $all: serviceIds },
+    location: {
+      $near: {
+        $geometry: { type: 'Point', coordinates: [longitude, latitude] },
+        $maxDistance: radiusKm * 1000,
+      },
+    },
+  };
+  if (eligibleProviderIds) {
+    providerFilter._id = { $in: eligibleProviderIds };
+  }
+  if (alreadyNotified.length) {
+    providerFilter._id = {
+      ...(providerFilter._id || {}),
+      $nin: alreadyNotified,
+    };
+  }
+  if (eligibleProviderUsers) {
+    providerFilter.user = { $in: [...eligibleProviderUsers] };
+  }
+
+  const providers = await Provider.find(providerFilter).select('user').lean();
+  const providerIds = providers.map((provider) => provider._id);
+
+  const update = await Booking.updateOne(
+    { _id: booking._id, status: 'pending', provider: null },
+    {
+      $set: {
+        dispatchStage: stageIndex + 1,
+        dispatchRadiusKm: radiusKm,
+        dispatchLastNotifiedAt: new Date(),
+      },
+      ...(providerIds.length
+        ? { $addToSet: { notifiedProviders: { $each: providerIds } } }
+        : {}),
+    }
+  );
+  if (!update.matchedCount) return { stage: stageIndex + 1, radiusKm, notified: 0 };
+
+  await Promise.allSettled(providers.map((provider) =>
+    Notif.newBookingRequest(provider.user, payload)
+  ));
+  return { stage: stageIndex + 1, radiusKm, notified: providers.length };
+}
+
+module.exports = { DISPATCH_RADII_KM, dispatchBooking };

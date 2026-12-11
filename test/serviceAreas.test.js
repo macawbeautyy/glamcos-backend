@@ -317,7 +317,7 @@ test('service-area API is mounted with public read/check routes and protected ad
   }
 });
 
-test('home booking requires coverage, saves the pinned location, and filters provider notifications', async (t) => {
+test('home booking requires customer coverage and starts provider dispatch at the nearest radius', async (t) => {
   setCoverageMocks(t, true);
   patch(Service, 'find', () => modelQuery([activeService()]), t);
   let created;
@@ -326,16 +326,23 @@ test('home booking requires coverage, saves the pinned location, and filters pro
     created = data;
     return {
       _id: 'booking-id',
+      userLocation: data.userLocation,
+      service: data.service,
       populate: async function () {
         this.service = { name: 'Cleaning' };
         return this;
       },
     };
   }, t);
+  let dispatchUpdate;
+  patch(Booking, 'updateOne', async (filter, update) => {
+    dispatchUpdate = { filter, update };
+    return { matchedCount: 1 };
+  }, t);
   patch(Booking, 'countDocuments', async () => 1, t);
   patch(Provider, 'find', (filter) => {
     providerFilter = filter;
-    return { select: () => ({ lean: async () => [] }) };
+    return modelQuery([]);
   }, t);
   patch(Notif, 'bookingReceived', async () => {}, t);
 
@@ -356,7 +363,10 @@ test('home booking requires coverage, saves the pinned location, and filters pro
   assert.equal(result.statusCode, 201);
   assert.deepEqual(created.userLocation, { type: 'Point', coordinates: [2, 2] });
   assert.equal(created.paymentMode, 'pay_online');
-  assert.deepEqual(providerFilter.serviceAreas.$in, [zoneId]);
+  assert.equal(providerFilter.serviceAreas, undefined);
+  assert.equal(providerFilter.location.$near.$maxDistance, 1000);
+  assert.deepEqual(providerFilter.location.$near.$geometry.coordinates, [2, 2]);
+  assert.equal(dispatchUpdate.update.$set.dispatchRadiusKm, 1);
 });
 
 test('salon bookings do not depend on home-service coverage configuration', async (t) => {
@@ -389,9 +399,13 @@ test('salon bookings do not depend on home-service coverage configuration', asyn
   assert.equal(providerFilter.serviceAreas, undefined);
 });
 
-test('provider acceptance revalidates current area membership for home bookings', async (t) => {
+test('provider acceptance validates customer coverage and provider distance without area assignment', async (t) => {
   setCoverageMocks(t, true);
-  const provider = { _id: 'provider-id', serviceAreas: [zoneId], servicesOffered: [serviceId] };
+  const provider = {
+    _id: 'provider-id',
+    location: { coordinates: [2, 2] },
+    servicesOffered: [serviceId],
+  };
   const pending = {
     _id: 'booking-id',
     status: 'pending',
@@ -402,6 +416,7 @@ test('provider acceptance revalidates current area membership for home bookings'
     date: '2030-01-07',
     time: '10:00 AM',
     userLocation: { coordinates: [2, 2] },
+    dispatchRadiusKm: 1,
   };
   let acceptFilter;
   patch(Provider, 'findOne', async () => provider, t);

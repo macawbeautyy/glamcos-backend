@@ -73,12 +73,12 @@ test('provider booking routes require an active provider profile on the shared u
 test('provider booking list includes the pending pool for an active provider', async (t) => {
   const provider = { _id: 'provider-id' };
   const pending = [{ _id: 'booking-id', status: 'pending', provider: null }];
-  let bookingFilter;
+  const bookingFilters = [];
   patch(Provider, 'findOne', async () => provider, t);
   patch(Service, 'find', () => query([]), t);
   patch(Booking, 'find', (filter) => {
-    bookingFilter = filter;
-    return query(pending);
+    bookingFilters.push(filter);
+    return query(filter.provider === provider._id ? [] : pending);
   }, t);
 
   const result = await responseHandler(bookingController.getProviderBookings, {
@@ -87,13 +87,53 @@ test('provider booking list includes the pending pool for an active provider', a
   });
 
   assert.equal(result.statusCode, 200);
-  assert.deepEqual(bookingFilter, {
-    $or: [
-      { provider: provider._id },
-      { provider: null, status: 'pending', declinedBy: { $ne: provider._id } },
-    ],
-  });
+  assert.ok(bookingFilters.some((filter) => filter.provider === provider._id));
+  assert.ok(bookingFilters.some((filter) =>
+    filter.provider === null &&
+    filter.status === 'pending' &&
+    filter.declinedBy?.$ne === provider._id
+  ));
   assert.deepEqual(result.body.data, pending);
+});
+
+test('home requests enter the provider queue only inside the booking dispatch radius', async (t) => {
+  const provider = {
+    _id: 'provider-id',
+    servicesOffered: [SERVICE_ID],
+    location: { coordinates: [0, 0] },
+  };
+  const nearby = {
+    _id: 'nearby-booking',
+    status: 'pending',
+    provider: null,
+    serviceMode: 'home',
+    service: SERVICE_ID,
+    userLocation: { coordinates: [0, 0] },
+    dispatchStage: 1,
+    dispatchRadiusKm: 1,
+    createdAt: new Date('2030-01-02'),
+  };
+  const farther = {
+    ...nearby,
+    _id: 'farther-booking',
+    userLocation: { coordinates: [0, 0.02] },
+  };
+  const bookingFilters = [];
+  patch(Provider, 'findOne', async () => provider, t);
+  patch(Service, 'find', () => query([]), t);
+  patch(Booking, 'find', (filter) => {
+    bookingFilters.push(filter);
+    if (filter.serviceMode === 'home') return query([nearby, farther]);
+    return query([]);
+  }, t);
+
+  const result = await responseHandler(bookingController.getProviderBookings, {
+    user: { _id: 'provider-user' },
+    query: {},
+  });
+
+  assert.ok(bookingFilters.some((filter) => filter.userLocation?.$near?.$maxDistance === 20_000));
+  assert.deepEqual(result.body.data.map((booking) => booking._id), ['nearby-booking']);
 });
 
 test('a customer booking appears in the provider queue and can be accepted', async (t) => {
@@ -224,7 +264,7 @@ test('a tagged free test service can be booked at zero total for a home visit', 
 
 test('free test booking queue is visible only to selected provider accounts', async (t) => {
   const provider = { _id: 'provider-record-id' };
-  let bookingFilter;
+  const bookingFilters = [];
   patch(Provider, 'findOne', async () => provider, t);
   patch(Service, 'find', () => query([{
     _id: 'test-service-id',
@@ -232,7 +272,7 @@ test('free test booking queue is visible only to selected provider accounts', as
     testProviderUsers: ['provider-user-1', 'provider-user-2'],
   }]), t);
   patch(Booking, 'find', (filter) => {
-    bookingFilter = filter;
+    bookingFilters.push(filter);
     return query([]);
   }, t);
 
@@ -240,13 +280,14 @@ test('free test booking queue is visible only to selected provider accounts', as
     user: { _id: 'provider-user-2' },
     query: {},
   });
-  assert.ok(bookingFilter.$or.some((entry) => entry.service?.$in?.includes('test-service-id')));
+  assert.ok(bookingFilters.some((filter) => filter.service?.$in?.includes('test-service-id')));
 
+  bookingFilters.length = 0;
   await responseHandler(bookingController.getProviderBookings, {
     user: { _id: 'provider-user-3' },
     query: {},
   });
-  assert.ok(!bookingFilter.$or.some((entry) => entry.service?.$in?.includes('test-service-id')));
+  assert.ok(!bookingFilters.some((filter) => filter.service?.$in?.includes('test-service-id')));
 });
 
 test('an unselected provider cannot accept a free test booking', async (t) => {

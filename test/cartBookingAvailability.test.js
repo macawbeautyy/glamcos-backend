@@ -18,6 +18,7 @@ const {
   parseDate,
 } = require('../src/services/bookingAvailability');
 const { reserveProviderTime, releaseProviderTime } = require('../src/services/bookingReservations');
+const { dispatchBooking } = require('../src/services/bookingDispatch');
 
 const SERVICE_ID = '507f1f77bcf86cd799439011';
 const PROVIDER_ID = '507f191e810c19729de860ea';
@@ -243,7 +244,7 @@ test('availability blocks overlapping existing appointments and days without wor
   }), []);
 });
 
-test('home availability requires an active assigned service area when launch coverage is enabled', async (t) => {
+test('home availability keeps customer coverage but matches providers by location, not assigned areas', async (t) => {
   const areaId = '507f1f77bcf86cd799439012';
   const area = {
     _id: areaId,
@@ -259,7 +260,6 @@ test('home availability requires an active assigned service area when launch cov
   const provider = {
     _id: PROVIDER_ID,
     servicesOffered: [SERVICE_ID],
-    serviceAreas: [areaId],
     workingHours: { mon: { from: '09:00', to: '10:00', off: false } },
   };
   patch(ServiceAreaConfig, 'findOne', () => query({ isEnabled: true }), t);
@@ -271,7 +271,9 @@ test('home availability requires an active assigned service area when launch cov
   let providerCalls = 0;
   patch(Provider, 'find', (filter) => {
     providerCalls += 1;
-    assert.deepEqual(filter.serviceAreas, { $in: [areaId] });
+    assert.equal(filter.serviceAreas, undefined);
+    assert.equal(filter.location.$near.$maxDistance, 20_000);
+    assert.deepEqual(filter.location.$near.$geometry.coordinates, [-79.5, 43.5]);
     return query([provider]);
   }, t);
   patch(Booking, 'find', () => query([]), t);
@@ -286,6 +288,7 @@ test('home availability requires an active assigned service area when launch cov
       longitude,
     },
   });
+
   const inside = await request('43.5', '-79.5');
   assert.equal(inside.body.data.slots.length, 2);
   assert.equal(providerCalls, 1);
@@ -293,6 +296,47 @@ test('home availability requires an active assigned service area when launch cov
   assert.equal(outside.body.data.available, false);
   assert.match(outside.body.data.reason, /No provider/);
   assert.equal(providerCalls, 1);
+});
+
+test('booking dispatch expands by timed radius waves and never notifies a provider twice', async (t) => {
+  const providerOne = { _id: '507f191e810c19729de860ea', user: 'provider-user-1' };
+  const providerTwo = { _id: '507f191e810c19729de860eb', user: 'provider-user-2' };
+  const filters = [];
+  const updates = [];
+  const notified = [];
+  patch(Provider, 'find', (filter) => {
+    filters.push(filter);
+    const radius = filter.location.$near.$maxDistance;
+    return query(radius === 1000 ? [providerOne] : [providerTwo]);
+  }, t);
+  patch(Booking, 'updateOne', async (filter, update) => {
+    updates.push({ filter, update });
+    return { matchedCount: 1 };
+  }, t);
+  patch(Notif, 'newBookingRequest', async (user) => { notified.push(user); }, t);
+
+  const booking = {
+    _id: 'booking-id',
+    service: SERVICE_ID,
+    services: [{ service: SERVICE_ID }],
+    status: 'pending',
+    provider: null,
+    userLocation: { coordinates: [-79.5, 43.5] },
+  };
+  const firstWave = await dispatchBooking(booking, { bookingId: booking._id });
+  const secondWave = await dispatchBooking({
+    ...booking,
+    dispatchStage: firstWave.stage,
+    notifiedProviders: [providerOne._id],
+  }, { bookingId: booking._id }, { startStage: firstWave.stage });
+
+  assert.deepEqual([firstWave.radiusKm, secondWave.radiusKm], [1, 5]);
+  assert.deepEqual([filters[0].location.$near.$maxDistance, filters[1].location.$near.$maxDistance], [1000, 5000]);
+  assert.deepEqual(filters[1]._id.$nin, [providerOne._id]);
+  assert.deepEqual(filters[0].servicesOffered, { $all: [SERVICE_ID] });
+  assert.deepEqual(notified, ['provider-user-1', 'provider-user-2']);
+  assert.equal(updates[0].update.$set.dispatchStage, 1);
+  assert.equal(updates[1].update.$set.dispatchStage, 2);
 });
 
 test('grouped booking persists a server-priced snapshot and selected provider', async (t) => {
