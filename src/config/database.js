@@ -18,6 +18,12 @@ const connectDB = async () => {
       `MongoDB Connected: ${conn.connection.host}:${conn.connection.port}/${conn.connection.name}`
     );
 
+    await Promise.all([
+      conn.connection.collection('bookings').createIndex({ userLocation: '2dsphere' }),
+      conn.connection.collection('providers').createIndex({ location: '2dsphere' }),
+    ]);
+    logger.info('Provider-dispatch geospatial indexes are ready');
+
     // Fix: drop old non-sparse phone index so sparse:true takes effect
     try {
       await conn.connection.collection('users').dropIndex('phone_1');
