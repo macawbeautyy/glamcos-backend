@@ -175,13 +175,11 @@ test('scheduled requests notify eligible providers without assigning before acce
       _id: PROVIDER_ID,
       user: 'provider-user-1',
       servicesOffered: [SERVICE_ID],
-      workingHours: { mon: { from: '09:00', to: '12:00', off: false } },
     },
     {
       _id: '507f191e810c19729de860ec',
       user: 'provider-user-2',
       servicesOffered: [SERVICE_ID],
-      workingHours: { mon: { from: '09:00', to: '12:00', off: false } },
     },
   ];
   const notifiedProviders = [];
@@ -199,6 +197,7 @@ test('scheduled requests notify eligible providers without assigning before acce
     return booking;
   }, t);
   patch(Booking, 'countDocuments', async () => 1, t);
+  patch(Booking, 'updateOne', async () => ({ matchedCount: 1 }), t);
   patch(Notif, 'bookingReceived', async () => {}, t);
   patch(Notif, 'newBookingRequest', async (providerId) => {
     notifiedProviders.push(providerId);
@@ -212,6 +211,8 @@ test('scheduled requests notify eligible providers without assigning before acce
       date: '2030-01-07',
       time: '09:00 AM',
       serviceMode: 'home',
+      userLat: 43.6532,
+      userLng: -79.3832,
     },
   });
 
@@ -219,6 +220,48 @@ test('scheduled requests notify eligible providers without assigning before acce
   assert.equal(booking.provider, null);
   assert.equal(booking.bookingType, 'scheduled');
   assert.deepEqual(notifiedProviders, ['provider-user-1', 'provider-user-2']);
+});
+
+test('home booking is accepted and starts dispatch when no provider is currently available', async (t) => {
+  const service = activeService();
+  let savedBooking;
+  let dispatchUpdate;
+  patchAvailabilityModels(t, { services: [service], providers: [] });
+  patch(Booking, 'findOne', () => query(null), t);
+  patch(Booking, 'create', async (payload) => {
+    savedBooking = {
+      ...payload,
+      populate: async function () {
+        this.service = service;
+        return this;
+      },
+    };
+    return savedBooking;
+  }, t);
+  patch(Booking, 'countDocuments', async () => 1, t);
+  patch(Booking, 'updateOne', async (_filter, update) => {
+    dispatchUpdate = update;
+    return { matchedCount: 1 };
+  }, t);
+  patch(Notif, 'bookingReceived', async () => {}, t);
+
+  const result = await responseHandler(bookingController.createBooking, {
+    user: { _id: 'customer-id', firstName: 'Customer' },
+    body: {
+      services: [{ serviceId: SERVICE_ID, quantity: 1 }],
+      bookingType: 'scheduled',
+      date: '2030-01-07',
+      time: '09:00 AM',
+      serviceMode: 'home',
+      userLat: 43.6532,
+      userLng: -79.3832,
+    },
+  });
+
+  assert.equal(result.statusCode, 201);
+  assert.equal(savedBooking.provider, null);
+  assert.equal(dispatchUpdate.$set.dispatchStage, 1);
+  assert.equal(dispatchUpdate.$set.dispatchRadiusKm, 1);
 });
 
 test('availability blocks overlapping existing appointments and days without working hours', () => {

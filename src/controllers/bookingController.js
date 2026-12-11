@@ -236,6 +236,21 @@ async function getAvailabilityContext(input) {
   if (coverageEnabled && coordinates) {
     coverageAreas = await findCoveringAreas(coordinates.latitude, coordinates.longitude);
   }
+  if (input.skipProviderAvailability) {
+    return {
+      ...selection,
+      date,
+      bookingType,
+      serviceMode,
+      city,
+      coverageEnabled,
+      coordinates,
+      coverageAreas,
+      providers: [],
+      bookings: [],
+      serviceDurations: new Map(),
+    };
+  }
 
   const providerFilter = {
     status: { $in: ['active', 'approved'] },
@@ -430,23 +445,28 @@ exports.createBooking = asyncHandler(async (req, res) => {
       latitude: req.body.latitude ?? userLat,
       longitude: req.body.longitude ?? userLng,
       providerId: req.body.providerId,
+      skipProviderAvailability: !req.body.providerId,
     });
-    const allSlots = slotsByProvider(availabilityContext, bookingDate);
-    const matchingSlots = allSlots.filter((slot) => parseTime(slot.time) === requestedTime);
-    if (!matchingSlots.length) {
-      throw ApiError.conflict('That time is no longer available. Refresh availability and choose another slot.');
+    if (selectedServiceMode === 'home' && availabilityContext.coverageEnabled &&
+        !availabilityContext.coverageAreas.length) {
+      throw ApiError.badRequest('Home service is not available at this location.');
     }
-    if (selectedBookingType === 'instant') {
-      const earliestTime = Math.min(...allSlots.map((slot) => parseTime(slot.time)));
-      if (requestedTime !== earliestTime) {
-        throw ApiError.conflict('The earliest instant slot has changed. Refresh availability and try again.');
-      }
-    }
-    const matchingProviderIds = new Set(matchingSlots.map((slot) => slot.providerId));
-    dispatchProviders = availabilityContext.providers.filter((provider) =>
-      matchingProviderIds.has(String(provider._id))
-    );
     if (req.body.providerId) {
+      const allSlots = slotsByProvider(availabilityContext, bookingDate);
+      const matchingSlots = allSlots.filter((slot) => parseTime(slot.time) === requestedTime);
+      if (!matchingSlots.length) {
+        throw ApiError.conflict('That time is no longer available. Refresh availability and choose another slot.');
+      }
+      if (selectedBookingType === 'instant') {
+        const earliestTime = Math.min(...allSlots.map((slot) => parseTime(slot.time)));
+        if (requestedTime !== earliestTime) {
+          throw ApiError.conflict('The earliest instant slot has changed. Refresh availability and try again.');
+        }
+      }
+      const matchingProviderIds = new Set(matchingSlots.map((slot) => slot.providerId));
+      dispatchProviders = availabilityContext.providers.filter((provider) =>
+        matchingProviderIds.has(String(provider._id))
+      );
       for (const candidate of dispatchProviders) {
         const reservation = await reserveProviderTime({
           providerId: candidate._id,
@@ -584,11 +604,17 @@ exports.createBooking = asyncHandler(async (req, res) => {
       providers = [chosenProvider];
     } else if (selectedServiceMode === 'home' && booking.userLocation?.coordinates?.length === 2) {
       await dispatchBooking(booking, payload, {
-        eligibleProviderIds: groupedRequest ? dispatchProviders.map((provider) => provider._id) : undefined,
         eligibleProviderUsers: eligibleTestProviderUsers || undefined,
       });
     } else if (groupedRequest) {
-      providers = dispatchProviders;
+      providers = await Provider.find({
+        isOnline: true,
+        isAvailable: true,
+        status: { $in: ['active', 'approved'] },
+        servicesOffered: { $all: requestedServiceIds },
+        ...testProviderFilter,
+      }).select('user').lean();
+      logger.info(`[Booking] No GPS — notifying all ${providers.length} online providers`);
     } else if (selectedServiceMode === 'home' && locationLat != null && locationLng != null) {
       const lat = Number(locationLat), lng = Number(locationLng);
       providers = await Provider.find({
