@@ -586,7 +586,12 @@ exports.createBooking = asyncHandler(async (req, res) => {
       : { user: { $in: [...eligibleTestProviderUsers] } };
     const locationLat = req.body.latitude ?? userLat;
     const locationLng = req.body.longitude ?? userLng;
-    const requestedServiceIds = selection.items.map((item) => item.service._id);
+    const providerServiceIds = selection.items
+      .filter((item) => !item.service.tags?.includes(FREE_TEST_TAG))
+      .map((item) => item.service._id);
+    const providerServiceFilter = providerServiceIds.length
+      ? { servicesOffered: { $all: providerServiceIds } }
+      : {};
     const payload = {
       bookingId: booking._id.toString(),
       serviceName: groupedRequest
@@ -605,13 +610,14 @@ exports.createBooking = asyncHandler(async (req, res) => {
     } else if (selectedServiceMode === 'home' && booking.userLocation?.coordinates?.length === 2) {
       await dispatchBooking(booking, payload, {
         eligibleProviderUsers: eligibleTestProviderUsers || undefined,
+        eligibleServiceIds: providerServiceIds,
       });
     } else if (groupedRequest) {
       providers = await Provider.find({
         isOnline: true,
         isAvailable: true,
         status: { $in: ['active', 'approved'] },
-        servicesOffered: { $all: requestedServiceIds },
+        ...providerServiceFilter,
         ...testProviderFilter,
       }).select('user').lean();
       logger.info(`[Booking] No GPS — notifying all ${providers.length} online providers`);
@@ -621,7 +627,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
         isOnline: true,
         isAvailable: true,
         status: 'active',
-        servicesOffered: { $all: requestedServiceIds },
+        ...providerServiceFilter,
         ...testProviderFilter,
         location: { $near: { $geometry: { type: 'Point', coordinates: [lng, lat] }, $maxDistance: 20_000 } },
       }).select('user displayName').lean();
@@ -630,7 +636,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
         isOnline: true,
         isAvailable: true,
         status: 'active',
-        servicesOffered: { $all: requestedServiceIds },
+        ...providerServiceFilter,
         ...testProviderFilter,
       }).select('user').lean();
       logger.info(`[Booking] No GPS — notifying all ${providers.length} online providers`);
@@ -680,6 +686,7 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
     .select('_id provider +testProviderUsers')
     .lean();
   const testServiceIds = testServices.map((service) => service._id);
+  const testServiceIdSet = new Set(testServiceIds.map(String));
   const eligibleTestServiceIds = testServices
     .filter((service) => {
       const selectedUsers = Array.isArray(service.testProviderUsers)
@@ -690,6 +697,7 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
         : String(service.provider) === String(req.user._id);
     })
     .map((service) => service._id);
+  const eligibleTestServiceIdSet = new Set(eligibleTestServiceIds.map(String));
 
   const pendingBase = {
     provider: null,
@@ -749,15 +757,25 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
   const homePendingBookings = pendingGroups
     .flat()
     .filter((booking) => {
+      const requestedServiceIds = (booking.services || [])
+        .map((item) => item.service?._id || item.service)
+        .filter(Boolean)
+        .map(String);
+      if (!requestedServiceIds.length && booking.service) {
+        requestedServiceIds.push(String(booking.service._id || booking.service));
+      }
+      const requestedTestServiceIds = requestedServiceIds.filter((serviceId) =>
+        testServiceIdSet.has(serviceId)
+      );
+      if (!requestedTestServiceIds.every((serviceId) =>
+        eligibleTestServiceIdSet.has(serviceId)
+      )) return false;
+
       if (offeredServiceIds) {
-        const requestedServiceIds = (booking.services || [])
-          .map((item) => item.service?._id || item.service)
-          .filter(Boolean)
-          .map(String);
-        if (!requestedServiceIds.length && booking.service) {
-          requestedServiceIds.push(String(booking.service._id || booking.service));
-        }
-        if (!requestedServiceIds.every((serviceId) => offeredServiceIds.has(serviceId))) return false;
+        const standardServiceIds = requestedServiceIds.filter((serviceId) =>
+          !testServiceIdSet.has(serviceId)
+        );
+        if (!standardServiceIds.every((serviceId) => offeredServiceIds.has(serviceId))) return false;
       }
       if (booking.serviceMode !== 'home' || !hasProviderLocation) return true;
       if (booking.dispatchStage != null && booking.dispatchStage < 1) return false;
@@ -794,11 +812,18 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
       (pendingBooking.provider && pendingBooking.provider.toString() !== provider._id.toString())) {
     throw ApiError.notFound('Booking not found, already assigned, or not pending');
   }
-  const freeTestService = await Service.findOne({
-    _id: pendingBooking.service,
+  const requestedServiceIds = (pendingBooking.services || [])
+    .map((item) => item.service?._id || item.service)
+    .filter(Boolean)
+    .map(String);
+  if (!requestedServiceIds.length && pendingBooking.service) {
+    requestedServiceIds.push(String(pendingBooking.service._id || pendingBooking.service));
+  }
+  const freeTestServices = await Service.find({
+    _id: { $in: requestedServiceIds },
     tags: FREE_TEST_TAG,
   }).select('provider +testProviderUsers').lean();
-  if (freeTestService) {
+  for (const freeTestService of freeTestServices) {
     const selectedUsers = Array.isArray(freeTestService.testProviderUsers)
       ? freeTestService.testProviderUsers.map(String)
       : [];
@@ -810,14 +835,9 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
     }
   }
   const offeredServices = new Set((provider.servicesOffered || []).map(String));
-  const requestedServiceIds = (pendingBooking.services || [])
-    .map((item) => item.service?._id || item.service)
-    .filter(Boolean)
-    .map(String);
-  if (!requestedServiceIds.length && pendingBooking.service) {
-    requestedServiceIds.push(String(pendingBooking.service._id || pendingBooking.service));
-  }
-  if (!requestedServiceIds.every((serviceId) => offeredServices.has(serviceId))) {
+  const freeTestServiceIds = new Set(freeTestServices.map((service) => String(service._id)));
+  const standardServiceIds = requestedServiceIds.filter((serviceId) => !freeTestServiceIds.has(serviceId));
+  if (!standardServiceIds.every((serviceId) => offeredServices.has(serviceId))) {
     throw ApiError.forbidden('You are not assigned to provide every service in this booking.');
   }
   assertFutureBooking(pendingBooking.date, pendingBooking.time);

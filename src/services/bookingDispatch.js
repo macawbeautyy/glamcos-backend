@@ -3,19 +3,26 @@ const Provider = require('../models/Provider');
 const { Notif } = require('./notifications');
 
 const DISPATCH_RADII_KM = [1, 5, 20];
+const FREE_TEST_TAG = 'free-test-booking';
 
 function getServiceIds(booking) {
-  const ids = (booking.services || [])
-    .map((item) => item.service?._id || item.service)
-    .filter(Boolean)
-    .map(String);
-  if (!ids.length && booking.service) ids.push(String(booking.service._id || booking.service));
+  const serviceItems = booking.services || [];
+  const ids = serviceItems.flatMap((item) => {
+    const service = item.service;
+    if (!service || (typeof service === 'object' && service.tags?.includes(FREE_TEST_TAG))) return [];
+    return [String(service._id || service)];
+  });
+  if (!serviceItems.length && booking.service &&
+      !(typeof booking.service === 'object' && booking.service.tags?.includes(FREE_TEST_TAG))) {
+    ids.push(String(booking.service._id || booking.service));
+  }
   return [...new Set(ids)];
 }
 
 async function dispatchBooking(booking, payload, {
   eligibleProviderIds,
   eligibleProviderUsers,
+  eligibleServiceIds,
   startStage = 0,
 } = {}) {
   const coordinates = booking.userLocation?.coordinates;
@@ -24,7 +31,7 @@ async function dispatchBooking(booking, payload, {
     return { stage: 0, radiusKm: 0, notified: 0 };
   }
 
-  const serviceIds = getServiceIds(booking);
+  const serviceIds = eligibleServiceIds === undefined ? getServiceIds(booking) : eligibleServiceIds;
   const alreadyNotified = (booking.notifiedProviders || []).map(String);
   const [longitude, latitude] = coordinates.map(Number);
 
@@ -38,7 +45,6 @@ async function dispatchBooking(booking, payload, {
     status: 'active',
     isOnline: true,
     isAvailable: true,
-    servicesOffered: { $all: serviceIds },
     location: {
       $near: {
         $geometry: { type: 'Point', coordinates: [longitude, latitude] },
@@ -46,6 +52,7 @@ async function dispatchBooking(booking, payload, {
       },
     },
   };
+  if (serviceIds.length) providerFilter.servicesOffered = { $all: serviceIds };
   if (eligibleProviderIds) {
     providerFilter._id = { $in: eligibleProviderIds };
   }

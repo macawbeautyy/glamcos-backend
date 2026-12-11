@@ -38,8 +38,8 @@ async function processBookingDispatch() {
     })
       .select('+notifiedProviders +userLocation')
       .populate('user', 'firstName')
-      .populate('service', 'name')
-      .populate('services.service', 'name')
+      .populate('service', 'name tags')
+      .populate('services.service', 'name tags')
       .limit(100)
       .lean();
 

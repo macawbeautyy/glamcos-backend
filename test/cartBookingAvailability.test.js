@@ -382,6 +382,35 @@ test('booking dispatch expands by timed radius waves and never notifies a provid
   assert.equal(updates[1].update.$set.dispatchStage, 2);
 });
 
+test('free test dispatch uses its explicit provider allowlist without requiring servicesOffered', async (t) => {
+  const provider = { _id: PROVIDER_ID, user: 'selected-provider-user' };
+  let providerFilter;
+  const notified = [];
+  patch(Provider, 'find', (filter) => {
+    providerFilter = filter;
+    return query([provider]);
+  }, t);
+  patch(Booking, 'updateOne', async () => ({ matchedCount: 1 }), t);
+  patch(Notif, 'newBookingRequest', async (user) => { notified.push(user); }, t);
+
+  const freeTestService = { _id: SERVICE_ID, tags: ['free-test-booking'] };
+  const result = await dispatchBooking({
+    _id: 'free-test-booking-id',
+    service: freeTestService,
+    services: [{ service: freeTestService }],
+    status: 'pending',
+    provider: null,
+    userLocation: { coordinates: [-79.5, 43.5] },
+  }, { bookingId: 'free-test-booking-id' }, {
+    eligibleProviderUsers: ['selected-provider-user'],
+  });
+
+  assert.equal(providerFilter.servicesOffered, undefined);
+  assert.deepEqual(providerFilter.user, { $in: ['selected-provider-user'] });
+  assert.equal(result.notified, 1);
+  assert.deepEqual(notified, ['selected-provider-user']);
+});
+
 test('grouped booking persists a server-priced snapshot and selected provider', async (t) => {
   const service = activeService(SERVICE_ID, { duration: 25, price: 240 });
   const secondService = activeService(SECOND_SERVICE_ID, { duration: 40, price: 100 });

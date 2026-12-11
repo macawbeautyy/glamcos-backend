@@ -422,7 +422,7 @@ test('provider acceptance validates customer coverage and provider distance with
   patch(Provider, 'findOne', async () => provider, t);
   patch(Booking, 'findOne', async () => null, t);
   patch(Booking, 'findById', async () => pending, t);
-  patch(Service, 'findOne', () => modelQuery(null), t);
+  patch(Service, 'find', () => modelQuery([]), t);
   patch(BookingReservation, 'updateOne', async () => ({ acknowledged: true }), t);
   patch(BookingReservation, 'findOneAndUpdate', () => modelQuery({ reservations: [] }), t);
   patch(Booking, 'findOneAndUpdate', (filter) => {
