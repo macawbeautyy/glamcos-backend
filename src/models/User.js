@@ -80,6 +80,11 @@ const UserSchema = new mongoose.Schema(
       minlength: [8, 'Password must be at least 8 characters'],
       select: false, // Never return password in queries
     },
+    authProvider: {
+      type: String,
+      enum: ['email', 'google', 'apple', 'phone', 'whatsapp'],
+      default: 'email',
+    },
     refreshToken: {
       type: String,
       select: false,
@@ -122,6 +127,18 @@ const UserSchema = new mongoose.Schema(
     // --- Verification ---
     isEmailVerified: { type: Boolean, default: false },
     isPhoneVerified: { type: Boolean, default: false },
+    profileComplete: { type: Boolean, default: true },
+    gender: {
+      type: String,
+      enum: ['female', 'male', 'prefer_not_to_say'],
+      default: null,
+    },
+    referralCode: {
+      type: String,
+      trim: true,
+      maxlength: [32, 'Referral code cannot exceed 32 characters'],
+      default: null,
+    },
     emailVerifyToken: String,
     emailVerifyExpire: Date,
     phoneOTP: String,

@@ -1,7 +1,14 @@
 const express = require('express');
 const multer  = require('multer');
 const router = express.Router();
-const { firebaseLogin } = require('../controllers/authController');
+const {
+  firebaseLogin,
+  sendWhatsAppLoginOtp,
+  verifyWhatsAppLoginOtp,
+  sendProfilePhoneOtp,
+  verifyProfilePhoneOtp,
+  completeProfile,
+} = require('../controllers/authController');
 
 const {
   register,
@@ -65,10 +72,15 @@ router.post('/refresh-token',  authLimiter, refreshToken);
 router.post('/forgot-password',authLimiter, forgotPassword);
 router.post('/reset-password', authLimiter, resetPassword);
 router.post('/firebase',       authLimiter, firebaseLogin);
+router.post('/whatsapp/send-otp', authLimiter, sendWhatsAppLoginOtp);
+router.post('/whatsapp/verify-otp', authLimiter, verifyWhatsAppLoginOtp);
 
 // ── Protected Routes ──────────────────────────────────────────────────────────
 router.get('/me',              protect, getMe);
 router.put('/me',              protect, updateProfile);
+router.post('/me/phone/send-otp', authLimiter, protect, sendProfilePhoneOtp);
+router.post('/me/phone/verify-otp', authLimiter, protect, verifyProfilePhoneOtp);
+router.post('/me/complete-profile', protect, completeProfile);
 router.post('/upload-avatar',  protect, avatarUpload.single('avatar'), uploadAvatar);
 router.put('/change-password', protect, changePasswordValidation, changePassword);
 router.post('/logout',         protect, logout);

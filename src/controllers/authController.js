@@ -1,11 +1,89 @@
 const User = require('../models/User');
+const PhoneOtpChallenge = require('../models/PhoneOtpChallenge');
 const ApiError = require('../utils/ApiError');
 const ApiResponse = require('../utils/ApiResponse');
 const asyncHandler = require('../utils/asyncHandler');
 const { sanitizeUser } = require('../utils/helpers');
 const config = require('../config/env');
+const crypto = require('crypto');
+const { sendWhatsAppOtp } = require('../services/whatsappNotify');
 
 const escapeRegex = (value = '') => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const OTP_TTL_MS = 5 * 60 * 1000;
+const OTP_RESEND_DELAY_MS = 30 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+
+const normalizeE164Phone = (value) => {
+  const phone = String(value || '').trim().replace(/[()\s-]/g, '');
+  if (!/^\+[1-9]\d{9,14}$/.test(phone)) {
+    throw ApiError.badRequest('Enter a valid phone number with country code.');
+  }
+  return phone;
+};
+
+const otpChallengeKey = (phone, purpose, userId) => (
+  `${purpose}:${userId || 'public'}:${phone}`
+);
+
+const hashPhoneOtp = (key, otp) => crypto
+  .createHmac('sha256', config.jwt.secret)
+  .update(`${key}:${otp}`)
+  .digest('hex');
+
+async function createPhoneOtpChallenge(phone, purpose, userId = null) {
+  const key = otpChallengeKey(phone, purpose, userId);
+  const now = new Date();
+  const previous = await PhoneOtpChallenge.findOne({ key });
+  if (previous && now.getTime() - previous.lastSentAt.getTime() < OTP_RESEND_DELAY_MS) {
+    throw ApiError.tooMany('Please wait before requesting another code.');
+  }
+
+  const otp = crypto.randomInt(100000, 1000000).toString();
+  await PhoneOtpChallenge.findOneAndUpdate(
+    { key },
+    {
+      key,
+      phone,
+      otpHash: hashPhoneOtp(key, otp),
+      attempts: 0,
+      lastSentAt: now,
+      expiresAt: new Date(now.getTime() + OTP_TTL_MS),
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true },
+  );
+
+  try {
+    await sendWhatsAppOtp(phone, otp);
+  } catch (sendError) {
+    await PhoneOtpChallenge.deleteOne({ key });
+    throw new ApiError(sendError.message || 'WhatsApp could not send a verification code.', 503);
+  }
+}
+
+async function consumePhoneOtpChallenge(phone, otpValue, purpose, userId = null) {
+  const otp = String(otpValue || '').trim();
+  if (!/^\d{6}$/.test(otp)) throw ApiError.badRequest('Enter the 6-digit verification code.');
+
+  const key = otpChallengeKey(phone, purpose, userId);
+  const challenge = await PhoneOtpChallenge.findOne({ key }).select('+otpHash');
+  if (!challenge || challenge.expiresAt.getTime() <= Date.now()) {
+    if (challenge) await PhoneOtpChallenge.deleteOne({ _id: challenge._id });
+    throw ApiError.badRequest('This code has expired. Request a new one.');
+  }
+  if (challenge.attempts >= OTP_MAX_ATTEMPTS) {
+    throw ApiError.tooMany('Too many incorrect codes. Request a new one.');
+  }
+
+  const expected = Buffer.from(challenge.otpHash, 'hex');
+  const provided = Buffer.from(hashPhoneOtp(key, otp), 'hex');
+  if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) {
+    challenge.attempts += 1;
+    await challenge.save();
+    throw ApiError.badRequest('The verification code is incorrect.');
+  }
+
+  await PhoneOtpChallenge.deleteOne({ _id: challenge._id });
+}
 
 /**
  * @desc    Register a new user
@@ -36,6 +114,8 @@ const register = asyncHandler(async (req, res) => {
     email,
     phone,
     password,
+    authProvider: 'email',
+    profileComplete: false,
     role: userRole,
     status: 'active',
   });
@@ -148,6 +228,10 @@ const firebaseLogin = asyncHandler(async (req, res) => {
     if (picture && !user.avatar) {
       user.avatar = picture;
     }
+    if (phone_number) user.isPhoneVerified = true;
+    if (!user.authProvider) {
+      user.authProvider = clientProvider || (phone_number ? 'phone' : 'google');
+    }
     user.lastLogin = new Date();
     user.loginCount += 1;
     await user.save({ validateBeforeSave: false });
@@ -168,6 +252,8 @@ const firebaseLogin = asyncHandler(async (req, res) => {
       phone:        phone_number    || undefined,   // undefined = field omitted entirely, sparse index ignores it
       avatar:       picture         || '',
       authProvider: clientProvider || (email ? 'google' : 'phone'),
+      isPhoneVerified: Boolean(phone_number),
+      profileComplete: false,
       role:         'user',
       status:       'active',
       isVerified:   true,
@@ -186,6 +272,143 @@ const firebaseLogin = asyncHandler(async (req, res) => {
   }
 
   sendTokenResponse(user, 200, 'Login successful', res);
+});
+
+const sendWhatsAppLoginOtp = asyncHandler(async (req, res) => {
+  if (req.body.whatsappConsent !== true) {
+    throw ApiError.badRequest('Please agree to receive a WhatsApp verification code.');
+  }
+  const phone = normalizeE164Phone(req.body.phone);
+  await createPhoneOtpChallenge(phone, 'login');
+  return ApiResponse.success(res, {
+    data: { sent: true },
+    message: 'A verification code has been sent to your WhatsApp.',
+  });
+});
+
+const verifyWhatsAppLoginOtp = asyncHandler(async (req, res) => {
+  const phone = normalizeE164Phone(req.body.phone);
+  await consumePhoneOtpChallenge(phone, req.body.otp, 'login');
+
+  let user = await User.findOne({ phone });
+  if (!user) {
+    const phoneDigits = phone.replace(/\D/g, '');
+    user = await User.create({
+      firstName: 'User',
+      lastName: '',
+      email: `phone-${phoneDigits}@users.macaw.invalid`,
+      phone,
+      password: crypto.randomBytes(32).toString('hex'),
+      authProvider: 'whatsapp',
+      isPhoneVerified: true,
+      profileComplete: false,
+      isVerified: true,
+      role: 'user',
+      status: 'active',
+      lastLogin: new Date(),
+      loginCount: 1,
+    });
+  } else {
+    user.isPhoneVerified = true;
+    user.lastLogin = new Date();
+    user.loginCount += 1;
+    await user.save({ validateBeforeSave: false });
+  }
+
+  if (user.status === 'suspended') {
+    throw ApiError.forbidden('Your account has been suspended. Contact support.');
+  }
+  if (user.status === 'banned') {
+    throw ApiError.forbidden('Your account has been permanently banned.');
+  }
+
+  sendTokenResponse(user, 200, 'Login successful', res);
+});
+
+const sendProfilePhoneOtp = asyncHandler(async (req, res) => {
+  const phone = normalizeE164Phone(req.body.phone);
+  const user = await User.findById(req.user.id);
+  if (!user) throw ApiError.notFound('User not found.');
+
+  if (user.phone === phone && user.isPhoneVerified) {
+    return ApiResponse.success(res, {
+      data: { alreadyVerified: true },
+      message: 'This phone number is already verified.',
+    });
+  }
+
+  const existingUser = await User.findOne({ phone, _id: { $ne: user._id } });
+  if (existingUser) throw ApiError.conflict('This phone number is already linked to another account.');
+
+  if (req.body.whatsappConsent !== true) {
+    throw ApiError.badRequest('Please agree to receive a WhatsApp verification code.');
+  }
+  await createPhoneOtpChallenge(phone, 'profile', user.id);
+  return ApiResponse.success(res, {
+    data: { sent: true },
+    message: 'A verification code has been sent to your WhatsApp.',
+  });
+});
+
+const verifyProfilePhoneOtp = asyncHandler(async (req, res) => {
+  const phone = normalizeE164Phone(req.body.phone);
+  const user = await User.findById(req.user.id);
+  if (!user) throw ApiError.notFound('User not found.');
+
+  await consumePhoneOtpChallenge(phone, req.body.otp, 'profile', user.id);
+  const existingUser = await User.findOne({ phone, _id: { $ne: user._id } });
+  if (existingUser) throw ApiError.conflict('This phone number is already linked to another account.');
+
+  user.phone = phone;
+  user.isPhoneVerified = true;
+  await user.save({ validateBeforeSave: false });
+  return ApiResponse.success(res, {
+    data: { user: sanitizeUser(user) },
+    message: 'Phone number verified successfully.',
+  });
+});
+
+const completeProfile = asyncHandler(async (req, res) => {
+  const user = await User.findById(req.user.id);
+  if (!user) throw ApiError.notFound('User not found.');
+
+  const fullName = String(req.body.fullName || '').trim().replace(/\s+/g, ' ');
+  const gender = String(req.body.gender || '').trim();
+  if (fullName.length < 2 || fullName.length > 100) {
+    throw ApiError.badRequest('Enter your full name (2 to 100 characters).');
+  }
+  if (!['female', 'male', 'prefer_not_to_say'].includes(gender)) {
+    throw ApiError.badRequest('Choose a gender option to continue.');
+  }
+  if (!user.phone || !user.isPhoneVerified) {
+    throw ApiError.badRequest('Verify your phone number to complete your profile.');
+  }
+
+  const email = String(req.body.email || '').trim().toLowerCase();
+  if (email && !/^\S+@\S+\.\S+$/.test(email)) {
+    throw ApiError.badRequest('Enter a valid email address.');
+  }
+  if (email && email !== user.email) {
+    const emailOwner = await User.findOne({ email, _id: { $ne: user._id } });
+    if (emailOwner) throw ApiError.conflict('This email is already linked to another account.');
+    user.email = email;
+  }
+
+  const [firstName, ...lastNameParts] = fullName.split(' ');
+  if (firstName.length > 50 || lastNameParts.join(' ').length > 50) {
+    throw ApiError.badRequest('Please use a shorter name.');
+  }
+  user.firstName = firstName;
+  user.lastName = lastNameParts.join(' ');
+  user.gender = gender;
+  user.referralCode = String(req.body.referralCode || '').trim().slice(0, 32) || null;
+  user.profileComplete = true;
+  await user.save({ validateBeforeSave: false });
+
+  return ApiResponse.success(res, {
+    data: { user: sanitizeUser(user) },
+    message: 'Profile completed successfully.',
+  });
 });
 
 /**
@@ -862,6 +1085,11 @@ module.exports = {
   register,
   login,
   firebaseLogin,
+  sendWhatsAppLoginOtp,
+  verifyWhatsAppLoginOtp,
+  sendProfilePhoneOtp,
+  verifyProfilePhoneOtp,
+  completeProfile,
   refreshToken,
   getMe,
   updateProfile,

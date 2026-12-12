@@ -48,4 +48,60 @@ async function sendWhatsAppAlert(text) {
   }
 }
 
-module.exports = { sendWhatsAppAlert, isConfigured };
+async function sendWhatsAppOtp(phone, code) {
+  const token = process.env.WHATSAPP_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const templateName = process.env.WHATSAPP_OTP_TEMPLATE_NAME;
+  if (!token || !phoneNumberId || !templateName) {
+    throw new Error('WhatsApp OTP is not configured on the server.');
+  }
+
+  const version = process.env.WHATSAPP_GRAPH_API_VERSION || 'v22.0';
+  let response;
+  try {
+    response = await fetch(`https://graph.facebook.com/${version}/${phoneNumberId}/messages`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to: phone.replace(/^\+/, ''),
+        type: 'template',
+        template: {
+          name: templateName,
+          language: { code: process.env.WHATSAPP_OTP_TEMPLATE_LANGUAGE || 'en' },
+          components: [
+            {
+              type: 'body',
+              parameters: [{ type: 'text', text: code }],
+            },
+            {
+              type: 'button',
+              sub_type: 'url',
+              index: '0',
+              parameters: [{ type: 'text', text: code }],
+            },
+          ],
+        },
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch (error) {
+    console.error('[WhatsApp OTP] Message request failed:', error?.message || error);
+    throw new Error('WhatsApp could not send a verification code. Please try again.');
+  }
+
+  if (!response.ok) {
+    let providerCode = '';
+    try {
+      const body = await response.json();
+      providerCode = body?.error?.code ? ` (Meta error ${body.error.code})` : '';
+    } catch (_) {}
+    console.error(`[WhatsApp OTP] Meta rejected the message: HTTP ${response.status}${providerCode}`);
+    throw new Error('WhatsApp could not send a verification code. Please try again.');
+  }
+}
+
+module.exports = { sendWhatsAppAlert, sendWhatsAppOtp, isConfigured };
