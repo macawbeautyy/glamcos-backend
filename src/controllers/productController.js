@@ -504,7 +504,8 @@ const getStoreStatsAdmin = asyncHandler(async (req, res) => {
 });
 
 /**
- * @desc    Admin creates a product on behalf of any user (by email)
+ * @desc    Admin creates a product for the Macaw store
+ *          (optionally under another user when sellerEmail is given)
  * @route   POST /api/v1/products/admin-create
  * @access  Private (Admin / Superadmin)
  */
@@ -517,9 +518,13 @@ const adminCreateProduct = asyncHandler(async (req, res) => {
     status,
   } = req.body;
 
-  if (!sellerEmail) throw ApiError.badRequest('sellerEmail is required');
-  const seller = await User.findOne({ email: sellerEmail.toLowerCase().trim() });
-  if (!seller) throw ApiError.badRequest(`No user found with email '${sellerEmail}'`);
+  // The Admin Panel publishes under the Macaw store (the signed-in admin).
+  // sellerEmail is still accepted for older callers.
+  let seller = req.user;
+  if (sellerEmail) {
+    seller = await User.findOne({ email: String(sellerEmail).toLowerCase().trim() });
+    if (!seller) throw ApiError.badRequest(`No user found with email '${sellerEmail}'`);
+  }
 
   const cat = await Category.findById(category);
   if (!cat) throw ApiError.badRequest('Category does not exist');
@@ -536,12 +541,13 @@ const adminCreateProduct = asyncHandler(async (req, res) => {
     price, comparePrice, stock, sku, brand, images, thumbnail,
     tags, variants, specifications,
     status: status || 'active',   // admin-created products go live immediately
+    ...(status ? {} : { productStatus: 'approved' }),
   });
 
   await product.populate('category', 'name slug');
   return ApiResponse.created(res, {
     data: product,
-    message: `Product created under ${sellerEmail}`,
+    message: sellerEmail ? `Product created under ${sellerEmail}` : 'Product added to the Macaw store',
   });
 });
 
