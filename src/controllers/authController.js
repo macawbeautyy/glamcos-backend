@@ -924,27 +924,37 @@ const deleteAccount = asyncHandler(async (req, res) => {
   const userId = req.user._id || req.user.id;
   const { reason } = req.body;
 
-  // Soft-delete: anonymise PII, flag the account, and invalidate all tokens
-  await User.findByIdAndUpdate(
-    userId,
+  // Soft-delete: anonymise PII, flag the account, and invalidate all tokens.
+  // phone, username and firebaseUid have unique *sparse* indexes. Sparse
+  // indexes skip missing fields but still index an explicit null, so setting
+  // them to null made every deletion after the first fail with a duplicate
+  // key error. They are removed with $unset instead. Removing firebaseUid
+  // also lets the person sign up again later with the same Google account.
+  const result = await User.updateOne(
+    { _id: userId },
     {
-      isDeleted:    true,
-      deletedAt:    new Date(),
-      deleteReason: reason || 'No reason given',
-      status:       'inactive',
-      email:        `deleted_${userId}@deleted.macaw`,
-      firstName:    'Deleted',
-      lastName:     'User',
-      phone:        null,
-      avatar:       null,
-      fcmTokens:    [],        // clear push tokens
-      refreshToken: null,      // invalidate refresh token
-      bio:          null,
-      socialLink:   null,
-      username:     null,
+      $set: {
+        isDeleted:    true,
+        deletedAt:    new Date(),
+        deleteReason: String(reason || 'No reason given').slice(0, 200),
+        status:       'inactive',
+        email:        `deleted_${userId}@deleted.macaw`,
+        firstName:    'Deleted',
+        lastName:     'User',
+        avatar:       null,
+        fcmTokens:    [],        // clear push tokens
+        refreshToken: null,      // invalidate refresh token
+        bio:          null,
+        socialLink:   null,
+      },
+      $unset: { phone: 1, username: 1, firebaseUid: 1 },
     },
     { strict: false }          // allow fields not yet in schema (safety net)
   );
+
+  if (!result.matchedCount) {
+    throw ApiError.notFound('Account not found.');
+  }
 
   return ApiResponse.success(res, {
     data: null,
