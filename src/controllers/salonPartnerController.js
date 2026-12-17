@@ -82,6 +82,19 @@ exports.myStatus = async (req, res) => {
 };
 
 // PATCH /api/v1/salon-partners/my — owner updates own approved salon profile
+// POST /api/v1/salon-partners/my/live-welcome-seen — the owner has seen "Your salon is live"
+exports.liveWelcomeSeen = async (req, res) => {
+  try {
+    await SalonPartner.updateOne(
+      { userId: req.user._id, status: 'approved', liveWelcomeSeenAt: { $exists: false } },
+      { $set: { liveWelcomeSeenAt: new Date() } },
+    );
+    res.json({ message: 'OK' });
+  } catch (err) {
+    res.status(500).json({ message: 'Server error.' });
+  }
+};
+
 exports.updateMyProfile = async (req, res) => {
   try {
     const partner = await SalonPartner.findOne({ userId: req.user._id, status: 'approved' });
@@ -92,7 +105,24 @@ exports.updateMyProfile = async (req, res) => {
       'avgMonthlySale', 'seatingCapacity', 'hasGst', 'gstNumber', 'services',
       'enableBooking', 'lat', 'lng', 'images',
     ];
-    allowed.forEach(k => { if (req.body[k] !== undefined) partner[k] = req.body[k]; });
+    const body = { ...req.body };
+    if (body.services !== undefined) {
+      if (!Array.isArray(body.services)) return res.status(400).json({ message: 'Choose what your salon offers.' });
+      const seen = new Set();
+      body.services = body.services
+        .map((x) => String(x ?? '').replace(/\s+/g, ' ').trim().slice(0, 40))
+        .filter((x) => x.length >= 2 && !seen.has(x.toLowerCase()) && seen.add(x.toLowerCase()));
+      if (!body.services.length) return res.status(400).json({ message: 'Choose at least one thing your salon offers.' });
+      if (body.services.length > 30) return res.status(400).json({ message: 'You can add up to 30.' });
+    }
+    if (body.lat !== undefined || body.lng !== undefined) {
+      const lat = Number(body.lat); const lng = Number(body.lng);
+      if (!(lat >= 6 && lat <= 37.5 && lng >= 68 && lng <= 97.5)) {
+        return res.status(400).json({ message: 'Pin your salon on the map.' });
+      }
+      body.lat = Math.round(lat * 1e6) / 1e6; body.lng = Math.round(lng * 1e6) / 1e6;
+    }
+    allowed.forEach(k => { if (body[k] !== undefined) partner[k] = body[k]; });
     await partner.save();
     res.json({ message: 'Profile updated.', partner });
   } catch (err) {
@@ -138,7 +168,13 @@ exports.list = async (req, res) => {
   try {
     const { status } = req.query;
     const filter = status ? { status } : {};
-    const partners = await SalonPartner.find(filter).sort({ createdAt: -1 });
+    const rows = await SalonPartner.find(filter).sort({ createdAt: -1 }).select('+bank.accountNumber');
+    const { present } = require('./salonOnboardingController');
+    // Registration details (documents, bank, what is missing) for the review screen.
+    const partners = await Promise.all(rows.map(async (row) => {
+      const view = await present(row, { forAdmin: true });
+      return { ...row.toObject(), bank: view.bank, documents: view.documents, missing: view.missing };
+    }));
     res.json({ partners });
   } catch (err) {
     res.status(500).json({ message: 'Server error.' });
@@ -149,8 +185,11 @@ exports.list = async (req, res) => {
 exports.updateStatus = async (req, res) => {
   try {
     const { status, adminNote } = req.body;
-    if (!['pending', 'approved', 'rejected'].includes(status)) {
+    if (!['pending', 'approved', 'rejected', 'changes_requested'].includes(status)) {
       return res.status(400).json({ message: 'Invalid status.' });
+    }
+    if (status === 'changes_requested' && !String(adminNote || '').trim()) {
+      return res.status(400).json({ message: 'Say what the salon needs to change.' });
     }
 
     const updates = { status, adminNote, reviewedAt: new Date(), reviewedBy: req.user._id };

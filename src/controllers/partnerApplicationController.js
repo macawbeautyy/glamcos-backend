@@ -25,6 +25,7 @@ const crypto = require('crypto');
 
 const PartnerApplication = require('../models/PartnerApplication');
 const Provider = require('../models/Provider');
+const SalonPartner = require('../models/SalonPartner');
 const User = require('../models/User');
 const Category = require('../models/Category');
 const Service = require('../models/Service');
@@ -37,11 +38,12 @@ const asyncHandler = require('../utils/asyncHandler');
 const { sanitizeUser } = require('../utils/helpers');
 const config = require('../config/env');
 const {
-  DEFAULT_DOCUMENTS, DEFAULT_TERMS_VERSION, DEFAULT_TERMS_URL, SECTIONS,
+  DEFAULT_DOCUMENTS, DEFAULT_TERMS_VERSION, DEFAULT_TERMS_URL, SECTIONS, REVIEW_SECTIONS,
 } = require('../config/partnerOnboarding');
 const docs = require('../services/partnerDocumentStorage');
 const auth = require('./authController');
-const { hasApprovedLead } = require('./partnerLeadController');
+const { hasApprovedLead, ensureSalonDraft } = require('./partnerLeadController');
+const PartnerLead = require('../models/PartnerLead');
 
 const APPLICATION_TOKEN_TTL = '7d';
 const APPLICATION_TOKEN_TYPE = 'partner_application';
@@ -80,7 +82,7 @@ async function getOnboardingConfig() {
     supportPhone: saved.supportPhone || '',
     supportEmail: saved.supportEmail || '',
     inviteOnly: saved.inviteOnly !== false,
-    sections: SECTIONS,
+    sections: REVIEW_SECTIONS,
   };
 }
 
@@ -115,8 +117,8 @@ function missingSections(app, onboardingConfig) {
 
   if (!(app.services && app.services.length)) missing.push('services');
 
-  const loc = app.location || {};
-  if (!loc.city || !loc.address || !loc.pincode) missing.push('location');
+  // Location is not asked any more: partners accept orders by distance from
+  // their live location. An older application may still carry it.
 
   const hours = app.workingHours || {};
   if (!WEEKDAYS.some((d) => hours[d] && !hours[d].off && hours[d].from && hours[d].to)) missing.push('availability');
@@ -195,6 +197,61 @@ async function audit(req, action, targetId, meta = {}) {
   }
 }
 
+/**
+ * Salon owners use the same Partner app as professionals. A salon approved in
+ * the Admin Panel signs in with the owner's phone. Older salon applications
+ * sent without an account get one here, since the code just proved the number.
+ */
+async function resolveSalon(phone, users) {
+  const variants = phoneVariants(phone);
+  const userIds = users.map((u) => u._id);
+  const salons = await SalonPartner.find({
+    $or: [{ userId: { $in: userIds } }, { phone: { $in: variants } }],
+  }).sort({ updatedAt: -1 });
+  const approved = salons.find((s) => s.status === 'approved');
+  if (!approved) {
+    // Registration in progress (draft / under review / changes asked / rejected).
+    let open = salons.find((s) => s.status !== 'rejected') || salons[0];
+    if (!open) {
+      // Salon request approved before registrations were opened automatically.
+      const lead = await PartnerLead.findOne({ phone: { $in: variants }, kind: 'salon', status: 'approved' }).sort({ createdAt: -1 });
+      if (lead) open = await ensureSalonDraft(lead);
+    }
+    return open ? { application: open } : null;
+  }
+
+  let user = users.find((u) => approved.userId && String(u._id) === String(approved.userId));
+  if (!user && approved.userId) user = await User.findById(approved.userId);
+  if (!user) user = users[0];
+  if (!user) {
+    const [firstName, ...rest] = String(approved.ownerName || 'Salon owner').trim().split(/\s+/);
+    // Email is unique and required on accounts: use the salon's email when it
+    // is free, else the same per-phone placeholder professionals get.
+    let email = String(approved.email || '').trim().toLowerCase();
+    if (email && await User.exists({ email })) email = '';
+    user = await new User({
+      firstName: firstName || 'Salon',
+      lastName: rest.join(' '),
+      email: email || `phone-${String(phone).replace(/\D/g, '')}@users.macaw.invalid`,
+      phone,
+      authProvider: 'phone',
+      isPhoneVerified: true,
+      profileComplete: false,
+      role: 'user',
+      status: 'active',
+      isVerified: true,
+      password: crypto.randomBytes(32).toString('hex'),
+    }).save({ validateBeforeSave: false });
+  }
+  if (!approved.userId || String(approved.userId) !== String(user._id)) {
+    approved.userId = user._id;
+    await approved.save({ validateBeforeSave: false });
+  }
+  return { approved, user };
+}
+
+const presentSalon = (salon) => ({ _id: salon._id, salonName: salon.salonName, city: salon.city });
+
 /** Work out what a verified phone number is to the partner side. */
 async function resolvePhone(phone) {
   const onboardingConfig = await getOnboardingConfig();
@@ -212,8 +269,35 @@ async function resolvePhone(phone) {
         return { state: 'suspended', reason: '', support };
       }
       const tokens = await issueUserTokens(user);
-      return { state: 'approved', user: sanitizeUser(user), tokens };
+      const salonMatch = await resolveSalon(phone, [user]);
+      return {
+        state: 'approved',
+        accountType: 'professional',
+        salon: salonMatch?.approved ? presentSalon(salonMatch.approved) : null,
+        user: sanitizeUser(user),
+        tokens,
+      };
     }
+  }
+
+  // Approved salon owner (and not an approved professional).
+  const salonMatch = await resolveSalon(phone, users);
+  if (salonMatch?.approved) {
+    const { user } = salonMatch;
+    if (user.status === 'suspended' || user.status === 'banned' || user.isDeleted) {
+      return { state: 'suspended', reason: '', support };
+    }
+    const tokens = await issueUserTokens(user);
+    return { state: 'approved', accountType: 'salon', salon: presentSalon(salonMatch.approved), user: sanitizeUser(user), tokens };
+  }
+  if (salonMatch?.application) {
+    // The Partner app opens the salon registration with this token.
+    return {
+      state: 'salon_application',
+      applicationToken: signApplicationToken(phone),
+      salonStatus: salonMatch.application.status,
+      support,
+    };
   }
 
   const applicationToken = signApplicationToken(phone);
@@ -684,7 +768,13 @@ const adminApprove = asyncHandler(async (req, res) => {
   }
 
   // 2. Create or update the operational Provider profile.
-  const loc = app.location || {};
+  const loc = { ...(app.location?.toObject ? app.location.toObject() : (app.location || {})) };
+  if (!loc.city) {
+    // The city from the join form, since the app no longer asks for it.
+    const lead = await PartnerLead.findOne({ phone: { $in: phoneVariants(app.phone) }, kind: { $ne: 'salon' } })
+      .sort({ createdAt: -1 }).select('city').lean();
+    if (lead?.city) loc.city = lead.city;
+  }
   const hasCoords = Number.isFinite(loc.latitude) && Number.isFinite(loc.longitude);
   const providerFields = {
     displayName: app.professional.businessName || app.personal.fullName,
@@ -759,7 +849,7 @@ const adminReject = asyncHandler(async (req, res) => {
 const adminRequestChanges = asyncHandler(async (req, res) => {
   const note = str(req.body.note, 500);
   if (!note) throw ApiError.badRequest('Tell the partner what to change.');
-  const sections = (Array.isArray(req.body.sections) ? req.body.sections : []).filter((s) => SECTIONS.includes(s));
+  const sections = (Array.isArray(req.body.sections) ? req.body.sections : []).filter((s) => REVIEW_SECTIONS.includes(s));
   const app = await PartnerApplication.findOneAndUpdate(
     { _id: req.params.id, status: 'submitted' },
     {

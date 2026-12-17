@@ -138,7 +138,7 @@ test('partner onboarding flow', { skip: !MONGO && 'set PARTNER_TEST_MONGO_URI to
   // ── Fill sections ─────────────────────────────────────────────────────────
   r = await call('PUT', '/partner-applications/me', { section: 'personal', data: { fullName: 'Priya Sharma', email: 'priya@test.invalid' } }, appToken);
   assert.equal(r.status, 200);
-  assert.deepEqual(r.body.data.missing, ['professional', 'services', 'location', 'availability', 'bank', 'documents']);
+  assert.deepEqual(r.body.data.missing, ['professional', 'services', 'availability', 'bank', 'documents']);
 
   r = await call('PUT', '/partner-applications/me', { section: 'personal', data: { dateOfBirth: '2015-01-01' } }, appToken);
   assert.equal(r.status, 400, 'under-18 rejected');

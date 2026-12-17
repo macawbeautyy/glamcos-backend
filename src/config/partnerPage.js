@@ -26,7 +26,7 @@ const DEFAULT_PARTNER_PAGE = {
   stepsTitle: 'How to join',
   steps: [
     { title: 'Send your details',  text: 'Fill in a short form. It takes a minute.' },
-    { title: 'Get a call from us', text: 'Our team reviews your request and calls you.' },
+    { title: 'We reach out to you', text: 'Our team reviews your request and reaches out to you.' },
     { title: 'Complete your profile', text: 'Sign in to the Macaw Partner app and upload your documents.' },
     { title: 'Start earning',      text: 'Once verified, you start receiving bookings.' },
   ],
@@ -39,12 +39,12 @@ const DEFAULT_PARTNER_PAGE = {
   ],
   form: {
     title: 'Send your details',
-    subtitle: 'Our team will call you within 2 working days.',
+    subtitle: 'Our team will reach out to you within 2 working days.',
     professions: ['Beautician', 'Hair stylist', 'Makeup artist', 'Spa therapist', 'Nail technician', 'Mehendi artist'],
     cities: [],
     submitLabel: 'Submit',
     successTitle: 'Request received',
-    successText: 'Thank you. Our team will review your details and call you soon. Once approved, you can sign in to the Macaw Partner app with this number.',
+    successText: 'Thank you. Our team will review your details and reach out to you soon. Once approved, you can sign in to the Macaw Partner app with this number.',
   },
   ctaLabel: 'Register now',
   contact: { phone: '', email: '' },

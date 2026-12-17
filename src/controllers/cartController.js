@@ -19,7 +19,7 @@ async function getOrCreateCart(userId) {
  */
 async function populatedCart(userId) {
   return Cart.findOne({ user: userId })
-    .populate('items.product', 'name thumbnail images price stock status slug')
+    .populate('items.product', 'name thumbnail images price stock status slug shippingInfo.estimatedDays')
     .populate('items.seller', 'firstName lastName vendorProfile.shopName');
 }
 

@@ -95,6 +95,10 @@ app.use(
 // This MUST be registered before the global 10kb parser so it wins
 app.use(`/api/${config.apiVersion}/ai`, express.json({ limit: '12mb' }));
 
+// Salon photos are sent as one base64 image per request (max ~1.5 MB each).
+app.use(`/api/${config.apiVersion}/salon-partners/my/images`, express.json({ limit: '3mb' }));
+app.use(`/api/${config.apiVersion}/salon-partners/onboarding/me/photos`, express.json({ limit: '3mb' }));
+
 // Razorpay webhook needs the raw body to check its signature (before the JSON parser).
 app.post(`/api/${config.apiVersion}/payments/razorpay/webhook`,
   express.raw({ type: 'application/json', limit: '100kb' }),

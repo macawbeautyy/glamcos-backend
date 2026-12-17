@@ -280,9 +280,19 @@ const Notif = {
   salonAppointmentCancelled: (ownerUserId, { userName, service, date, timeSlot }) =>
     sendToUser(ownerUserId, { title: `Booking Cancelled`, body: `${userName}'s ${service} on ${date} at ${timeSlot} was cancelled.`, data: { screen: 'SalonDashboard' }, channel: CH.BOOKINGS, prefKey: 'booking_alerts' }),
 
+  salonAppointmentUpdated: (customerUserId, { salonName, service, date, timeSlot, status }) => {
+    const copy = {
+      confirmed: { title: 'Salon booking confirmed', body: `${salonName} confirmed your ${service} on ${date} at ${timeSlot}.` },
+      completed: { title: 'Thanks for visiting', body: `Hope you loved your ${service} at ${salonName}.` },
+      cancelled: { title: 'Salon booking cancelled', body: `${salonName} cancelled your ${service} on ${date} at ${timeSlot}. You can book another time.` },
+    }[status];
+    if (!copy) return Promise.resolve();
+    return sendToUser(customerUserId, { ...copy, data: { screen: 'Appointments' }, channel: CH.BOOKINGS, prefKey: 'booking_alerts' });
+  },
+
   // SALON PARTNER PROGRAM
   salonPartnerApproved: (userId, { salonName } = {}) =>
-    sendToUser(userId, { title: `You're a Macaw Salon Partner! 🎉`, body: `${salonName || 'Your salon'} has been approved — you're now live on the app and ready to receive bookings.`, data: { screen: 'SalonDashboard' }, channel: CH.PROVIDER, priority: 'high' }),
+    sendToUser(userId, { title: `You're a Macaw Salon Partner! 🎉`, body: `${salonName || 'Your salon'} is approved. Open the Macaw Partner app and sign in with this number to manage your bookings.`, data: { screen: 'SalonDashboard' }, channel: CH.PROVIDER, priority: 'high' }),
 
   salonPartnerRejected: (userId, { salonName, reason } = {}) =>
     sendToUser(userId, { title: `Application Update`, body: `${salonName || 'Your salon'} application needs a look${reason ? `: ${reason}` : '.'} Update your details and resubmit.`, data: { screen: 'SalonPartner' }, channel: CH.PROVIDER }),

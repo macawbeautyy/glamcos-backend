@@ -31,6 +31,21 @@ const connectDB = async () => {
       logger.info('Provider-dispatch geospatial indexes are ready');
     }
 
+    // Salon slots now take one booking per seat: drop the old
+    // one-booking-per-slot index (it also blocked rebooking a cancelled slot),
+    // then build the per-seat ones.
+    try {
+      await conn.connection.collection('salonappointments').dropIndex('partnerId_1_date_1_timeSlot_1');
+      logger.info('Dropped old one-booking-per-salon-slot index');
+    } catch (e) {
+      // Already dropped or never existed
+    }
+    try {
+      await require('../models/SalonAppointment').createIndexes();
+    } catch (e) {
+      logger.warn(`Could not ensure salon booking indexes: ${e.message}`);
+    }
+
     // Fix: drop old non-sparse phone index so sparse:true takes effect
     try {
       await conn.connection.collection('users').dropIndex('phone_1');

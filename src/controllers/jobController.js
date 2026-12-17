@@ -14,7 +14,10 @@ function getRazorpayClient() {
   if (!Razorpay) throw ApiError.internal('Razorpay SDK not installed');
   const keyId = process.env.RAZORPAY_KEY_ID;
   const keySecret = process.env.RAZORPAY_KEY_SECRET;
-  if (!keyId || !keySecret) throw ApiError.internal('Razorpay credentials not configured');
+  if (!keyId || !keySecret) {
+    console.error('[payments] RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET are not set');
+    throw ApiError.internal('Online payments are not available right now. Please try again later.');
+  }
   return new Razorpay({ key_id: keyId, key_secret: keySecret });
 }
 

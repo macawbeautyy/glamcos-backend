@@ -44,8 +44,32 @@ function phoneVariants(e164) {
   return [...out];
 }
 
+/** An approved professional request (a salon request doesn't open the professional form). */
 async function hasApprovedLead(e164) {
-  return !!(await PartnerLead.exists({ phone: { $in: phoneVariants(e164) }, status: 'approved' }));
+  return !!(await PartnerLead.exists({ phone: { $in: phoneVariants(e164) }, status: 'approved', kind: { $ne: 'salon' } }));
+}
+
+/**
+ * Approving a salon request opens a salon registration (draft) for that
+ * number, which the owner completes in the Partner app. Safe to call again.
+ */
+async function ensureSalonDraft(lead) {
+  const SalonPartner = require('../models/SalonPartner');
+  const variants = phoneVariants(lead.phone);
+  const open = await SalonPartner.findOne({ phone: { $in: variants }, status: { $ne: 'rejected' } });
+  if (open) return open;
+  return SalonPartner.create({
+    ownerName: lead.name,
+    phone: lead.phone,
+    salonName: lead.salonName || `${lead.name}'s salon`,
+    city: lead.city,
+    area: lead.area || undefined,
+    userId: lead.user || undefined,
+    leadId: lead._id,
+    enableBooking: true,
+    openHours: '', // the owner picks their hours in the Partner app
+    status: 'draft',
+  });
 }
 
 async function audit(req, action, targetId, meta = {}) {
@@ -176,8 +200,11 @@ const presentLead = (lead) => ({
   name: lead.name,
   phone: lead.phone,
   city: lead.city,
+  kind: lead.kind || 'professional',
   profession: lead.profession,
   gender: lead.gender,
+  salonName: lead.salonName,
+  area: lead.area,
   homeServices: lead.homeServices,
   status: lead.status,
   reviewNote: lead.reviewNote,
@@ -190,18 +217,25 @@ const submitLead = asyncHandler(async (req, res) => {
   if (!page.enabled) throw ApiError.badRequest('Partner registrations are closed right now.');
 
   const body = req.body || {};
+  const kind = body.kind === 'salon' ? 'salon' : 'professional';
   const name = str(body.name, 80);
   const city = str(body.city, 80);
   const profession = str(body.profession, 80);
   const gender = str(body.gender, 10).toLowerCase();
+  const salonName = str(body.salonName, 120);
+  const area = str(body.area, 120);
   if (name.length < 2) throw ApiError.badRequest('Enter your full name.');
   const phone = normalizePhone(body.phone);
   if (city.length < 2) throw ApiError.badRequest('Enter your city.');
-  if (!profession) throw ApiError.badRequest('Choose your profession.');
-  if (!['female', 'male', 'other'].includes(gender)) throw ApiError.badRequest('Choose your gender.');
+  if (kind === 'salon') {
+    if (salonName.length < 2) throw ApiError.badRequest('Enter your salon name.');
+  } else {
+    if (!profession) throw ApiError.badRequest('Choose your profession.');
+    if (!['female', 'male', 'other'].includes(gender)) throw ApiError.badRequest('Choose your gender.');
+  }
   if (body.acceptTerms !== true) throw ApiError.badRequest('Please agree to be contacted about joining Macaw.');
 
-  const existing = await PartnerLead.findOne({ phone: { $in: phoneVariants(phone) } }).sort({ createdAt: -1 });
+  const existing = await PartnerLead.findOne({ phone: { $in: phoneVariants(phone) }, kind: kind === 'salon' ? 'salon' : { $ne: 'salon' } }).sort({ createdAt: -1 });
   if (existing && existing.status === 'approved') {
     return ApiResponse.success(res, {
       data: presentLead(existing),
@@ -210,8 +244,12 @@ const submitLead = asyncHandler(async (req, res) => {
   }
 
   const fields = {
-    name, phone, city, profession, gender,
-    homeServices: body.homeServices === true,
+    kind, name, phone, city,
+    profession: kind === 'salon' ? undefined : profession,
+    gender: kind === 'salon' ? undefined : gender,
+    salonName: kind === 'salon' ? salonName : undefined,
+    area: kind === 'salon' ? area : undefined,
+    homeServices: kind === 'salon' ? false : body.homeServices === true,
     user: req.user?._id || existing?.user || null,
   };
 
@@ -225,8 +263,8 @@ const submitLead = asyncHandler(async (req, res) => {
     try {
       const { sendToAdmins } = require('../services/notifications');
       await sendToAdmins({
-        title: 'New partner request',
-        body: `${name}, ${profession} in ${city}`,
+        title: kind === 'salon' ? 'New salon request' : 'New partner request',
+        body: kind === 'salon' ? `${salonName} (${name}) in ${city}` : `${name}, ${profession} in ${city}`,
         data: { screen: 'PartnerLeads', leadId: String(lead._id) },
       });
     } catch (err) {
@@ -242,25 +280,32 @@ const getMyLead = asyncHandler(async (req, res) => {
   if (req.user.phone) {
     try { or.push({ phone: { $in: phoneVariants(normalizePhone(req.user.phone)) } }); } catch { /* unusual stored phone */ }
   }
-  const lead = await PartnerLead.findOne({ $or: or }).sort({ createdAt: -1 });
+  const filter = { $or: or };
+  if (req.query.kind === 'salon') filter.kind = 'salon';
+  else if (req.query.kind === 'professional') filter.kind = { $ne: 'salon' };
+  const lead = await PartnerLead.findOne(filter).sort({ createdAt: -1 });
   return ApiResponse.success(res, { data: lead ? presentLead(lead) : null });
 });
 
 const adminList = asyncHandler(async (req, res) => {
-  const { status, search } = req.query;
+  const { status, search, kind } = req.query;
   const page = Math.max(1, parseInt(req.query.page, 10) || 1);
   const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
   const filter = {};
   if (['new', 'approved', 'rejected'].includes(status)) filter.status = status;
+  const kindMatch = {};
+  if (kind === 'salon') kindMatch.kind = 'salon';
+  else if (kind === 'professional') kindMatch.kind = { $ne: 'salon' };
+  Object.assign(filter, kindMatch);
   const q = str(search, 60);
   if (q) {
     const rx = new RegExp(escapeRegex(q), 'i');
-    filter.$or = [{ name: rx }, { phone: rx }, { city: rx }, { profession: rx }];
+    filter.$or = [{ name: rx }, { phone: rx }, { city: rx }, { profession: rx }, { salonName: rx }];
   }
   const [items, total, counts] = await Promise.all([
     PartnerLead.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit),
     PartnerLead.countDocuments(filter),
-    PartnerLead.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
+    PartnerLead.aggregate([{ $match: kindMatch }, { $group: { _id: '$status', n: { $sum: 1 } } }]),
   ]);
   const byStatus = Object.fromEntries(counts.map((c) => [c._id, c.n]));
   return ApiResponse.success(res, {
@@ -284,6 +329,7 @@ async function review(req, res, nextStatus, action) {
   lead.reviewedAt = new Date();
   lead.history.push({ action, by: req.user._id, note });
   await lead.save();
+  if (lead.kind === 'salon' && nextStatus === 'approved') await ensureSalonDraft(lead);
   await audit(req, `partner_lead.${action}`, lead._id, { phone: lead.phone, note });
   return ApiResponse.success(res, { data: presentLead(lead), message: `Request ${nextStatus === 'new' ? 'reopened' : nextStatus}` });
 }
@@ -296,6 +342,6 @@ module.exports = {
   getPage, submitLead, getMyLead,
   adminList, adminApprove, adminReject, adminReopen,
   adminGetPage, adminUpdatePage, adminResetPage,
-  hasApprovedLead,
+  hasApprovedLead, ensureSalonDraft,
   _internal: { normalizePhone, phoneVariants, sanitizePage, presentPage },
 };

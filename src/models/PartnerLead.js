@@ -11,8 +11,12 @@ const PartnerLeadSchema = new mongoose.Schema(
     name:         { type: String, required: true, trim: true, maxlength: 80 },
     phone:        { type: String, required: true, trim: true, index: true }, // E.164
     city:         { type: String, required: true, trim: true, maxlength: 80 },
-    profession:   { type: String, required: true, trim: true, maxlength: 80 },
-    gender:       { type: String, enum: ['female', 'male', 'other'], required: true },
+    // professional: a beautician / stylist. salon: a salon owner listing their salon.
+    kind:         { type: String, enum: ['professional', 'salon'], default: 'professional', index: true },
+    profession:   { type: String, required() { return this.kind !== 'salon'; }, trim: true, maxlength: 80 },
+    gender:       { type: String, enum: ['female', 'male', 'other'], required() { return this.kind !== 'salon'; } },
+    salonName:    { type: String, trim: true, maxlength: 120 },
+    area:         { type: String, trim: true, maxlength: 120 },
     homeServices: { type: Boolean, default: false },
     source:       { type: String, default: 'customer_app', maxlength: 40 },
     user:         { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }, // signed-in customer, if any
