@@ -95,6 +95,11 @@ app.use(
 // This MUST be registered before the global 10kb parser so it wins
 app.use(`/api/${config.apiVersion}/ai`, express.json({ limit: '12mb' }));
 
+// Razorpay webhook needs the raw body to check its signature (before the JSON parser).
+app.post(`/api/${config.apiVersion}/payments/razorpay/webhook`,
+  express.raw({ type: 'application/json', limit: '100kb' }),
+  require('./src/controllers/razorpayWebhookController').handleRazorpayWebhook);
+
 // Parse JSON bodies (limit 10kb to prevent abuse)
 app.use(express.json({ limit: '10kb' }));
 

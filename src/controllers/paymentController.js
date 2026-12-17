@@ -1,6 +1,8 @@
 const crypto = require('crypto');
 const Order = require('../models/Order');
 const Booking = require('../models/Booking');
+const Cart = require('../models/Cart');
+const Product = require('../models/Product');
 const ApiError = require('../utils/ApiError');
 const ApiResponse = require('../utils/ApiResponse');
 const asyncHandler = require('../utils/asyncHandler');
@@ -141,12 +143,36 @@ const verifyRazorpayPayment = asyncHandler(async (req, res) => {
 
   // Idempotent: if already paid, just return success.
   if (order.payment.status !== 'paid') {
+    // A payment can still succeed after the app reported it as cancelled
+    // (UPI apps sometimes confirm late). Bring that order back and take its
+    // stock again, since cancelling released it.
+    const revived = order.status === 'cancelled';
+    if (revived) {
+      for (const line of order.items) {
+        await Product.updateOne(
+          { _id: line.product, trackInventory: true },
+          { $inc: { stock: -line.quantity, totalSold: line.quantity } }
+        );
+      }
+      order.cancelReason = null;
+      order.cancelledAt  = null;
+    }
     order.payment.razorpayPaymentId = razorpayPaymentId;
     order.payment.razorpaySignature = razorpaySignature;
     order.payment.status            = 'paid';
+    order.payment.failureReason     = null;
     order.payment.paidAt            = new Date();
-    if (order.status === 'pending') order.status = 'confirmed';
+    if (order.status === 'pending' || revived) order.status = 'confirmed';
     await order.save();
+
+    // The order is placed now: empty the ordered products from the bag and
+    // send the "order placed" notifications.
+    const productIds = order.items.map((i) => i.product);
+    await Cart.updateOne(
+      { user: order.user },
+      { $pull: { items: { product: { $in: productIds } } }, $set: { couponCode: null } }
+    ).catch(() => {});
+    require('./orderController').notifyOrderPlaced(order);
   }
 
   return ApiResponse.success(res, {
@@ -183,6 +209,21 @@ const markRazorpayFailed = asyncHandler(async (req, res) => {
 
   order.payment.status        = 'failed';
   order.payment.failureReason = String(reason).slice(0, 500);
+
+  // An unpaid online order was never placed: cancel it and release the stock
+  // it reserved. The bag was not emptied for it, so the customer can try again.
+  // If the payment still goes through later, verification brings it back.
+  if (order.status === 'pending') {
+    for (const line of order.items) {
+      await Product.updateOne(
+        { _id: line.product, trackInventory: true },
+        { $inc: { stock: line.quantity, totalSold: -line.quantity } }
+      );
+    }
+    order.status       = 'cancelled';
+    order.cancelReason = 'Payment not completed';
+    order.cancelledAt  = new Date();
+  }
   await order.save();
 
   return ApiResponse.success(res, {
@@ -209,6 +250,9 @@ const createRazorpayBookingOrder = asyncHandler(async (req, res) => {
   if (booking.paymentStatus === 'paid') {
     throw ApiError.badRequest('This booking is already paid');
   }
+  if (booking.status === 'cancelled') {
+    throw ApiError.badRequest('This booking was cancelled. Please book again.');
+  }
 
   // SECURITY: Always use the server-stored booking amount — never trust client-supplied amounts.
   const serverAmount = booking.amount;
@@ -229,8 +273,9 @@ const createRazorpayBookingOrder = asyncHandler(async (req, res) => {
     },
   });
 
+  // paymentMode changes only once the payment is verified (bookingPayments),
+  // so an abandoned payment never changes how a booking is settled.
   booking.razorpayOrderId = rzpOrder.id;
-  booking.paymentMode     = 'pay_online';
   await booking.save();
 
   return ApiResponse.success(res, {
@@ -278,23 +323,15 @@ const verifyRazorpayBookingPayment = asyncHandler(async (req, res) => {
     throw ApiError.forbidden('You cannot verify another user\'s payment');
   }
 
-  if (booking.paymentStatus !== 'paid') {
-    booking.razorpayPaymentId = razorpayPaymentId;
-    booking.razorpaySignature = razorpaySignature;
-    booking.paymentStatus     = 'paid';
-    if (booking.status === 'pending') booking.status = 'confirmed';
-    await booking.save();
-
-    // Notify user of successful payment (non-blocking)
-    Notif.paymentSuccess(booking.user, {
-      bookingId:   booking._id,
-      amount:      booking.amount,
-      serviceName: 'your booking',
-    }).catch(() => {});
-  }
+  // Payment no longer marks the booking confirmed: a partner accepting it does.
+  // (Previously a paid booking became "confirmed" with no partner, which
+  // stopped every partner from accepting it.)
+  const saved = await require('../services/bookingPayments').markBookingPaid(booking, {
+    paymentId: razorpayPaymentId, signature: razorpaySignature,
+  });
 
   return ApiResponse.success(res, {
-    data: { bookingId: booking._id, status: booking.status, paymentStatus: booking.paymentStatus },
+    data: { bookingId: saved._id, status: saved.status, paymentStatus: saved.paymentStatus },
     message: 'Booking payment verified successfully',
   });
 });
@@ -326,6 +363,7 @@ const markRazorpayBookingFailed = asyncHandler(async (req, res) => {
 });
 
 module.exports = {
+  getRazorpayClient,
   createRazorpayOrder,
   verifyRazorpayPayment,
   markRazorpayFailed,

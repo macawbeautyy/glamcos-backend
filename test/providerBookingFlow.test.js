@@ -1,6 +1,22 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
+// Partner money is covered by test/partnerMoney.test.js against a real
+// database; here its database calls are replaced so these model mocks hold.
+const partnerMoney = require('../src/services/partnerMoney');
+Object.assign(partnerMoney, {
+  computeSplit: async () => ({ grossPaise: 0, platformSharePaise: 0, partnerEarningPaise: 0 }),
+  reserveCover: async () => true,
+  releaseCover: async () => 0,
+  settleCompletedBooking: async () => null,
+  moneyOf: async () => null,
+  settings: async () => ({ requireCompletionCode: false, partnerReleaseCutoffHours: 2, holdDays: 3 }),
+});
+Object.assign(require('../src/services/serviceCode'), {
+  codeFor: async () => '1234',
+  checkCode: async () => ({ ok: true }),
+});
+
 const Booking = require('../src/models/Booking');
 const Provider = require('../src/models/Provider');
 const Service = require('../src/models/Service');

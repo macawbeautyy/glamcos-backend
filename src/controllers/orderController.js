@@ -133,8 +133,9 @@ const createOrder = asyncHandler(async (req, res) => {
         }
       }
 
-      // Empty the cart if we used it
-      if (cart) {
+      // Empty the cart if we used it. An online order keeps the cart until
+      // the payment is verified, so a cancelled payment leaves the bag as it was.
+      if (cart && paymentMethod === 'cod') {
         cart.items = [];
         cart.couponCode = null;
         await cart.save({ session });
@@ -148,23 +149,36 @@ const createOrder = asyncHandler(async (req, res) => {
     .populate('items.product', 'name slug thumbnail')
     .populate('items.seller', 'firstName lastName vendorProfile.shopName');
 
-  // Notify user (non-blocking)
-  Notif.orderPlaced(req.user.id, {
+  // Cash on delivery is placed now. An online order is only "placed" once
+  // its payment is verified (see paymentController.verifyRazorpayPayment),
+  // so the customer, the team and sellers are not told about unpaid orders.
+  if (paymentMethod === 'cod') notifyOrderPlaced(order);
+
+  return ApiResponse.created(res, {
+    data: populated,
+    message: paymentMethod === 'cod' ? 'Order placed successfully' : 'Order created, waiting for payment',
+  });
+});
+
+/**
+ * Tell the customer, the team (WhatsApp) and each seller about a placed
+ * order. Non-blocking: failures are ignored.
+ */
+function notifyOrderPlaced(order) {
+  Notif.orderPlaced(order.user, {
     orderId:     order._id,
     orderNumber: order.orderNumber,
   }).catch(() => {});
 
   require('../services/whatsappNotify').sendWhatsAppAlert(
-    `📦 New Order placed\n#${order.orderNumber || order._id} · ₹${total}`
+    `📦 New Order placed\n#${order.orderNumber || order._id} · ₹${order.total}`
   ).catch(() => {});
 
-  // Notify each unique seller that they have a new order (non-blocking)
   const sellerMap = new Map();
-  for (const line of orderItems) {
+  for (const line of order.items || []) {
     if (!line.seller) continue;
-    const key = line.seller.toString();
-    if (!sellerMap.has(key)) sellerMap.set(key, 0);
-    sellerMap.set(key, sellerMap.get(key) + 1);
+    const key = (line.seller._id || line.seller).toString();
+    sellerMap.set(key, (sellerMap.get(key) || 0) + 1);
   }
   for (const [sellerUserId, count] of sellerMap) {
     Notif.newOrderForSeller(sellerUserId, {
@@ -173,12 +187,7 @@ const createOrder = asyncHandler(async (req, res) => {
       itemCount:   count,
     }).catch(() => {});
   }
-
-  return ApiResponse.created(res, {
-    data: populated,
-    message: 'Order placed successfully',
-  });
-});
+}
 
 /**
  * @desc    List the current user's orders
@@ -187,7 +196,12 @@ const createOrder = asyncHandler(async (req, res) => {
  */
 const getMyOrders = asyncHandler(async (req, res) => {
   const { page, limit, skip } = parsePagination(req.query);
-  const filter = { user: req.user.id };
+  // Online orders whose payment was cancelled or failed were never placed,
+  // so they are left out of the customer's list.
+  const filter = {
+    user: req.user.id,
+    $nor: [{ status: 'cancelled', 'payment.status': 'failed' }],
+  };
   if (req.query.status) filter.status = req.query.status;
 
   const [orders, total] = await Promise.all([
@@ -443,4 +457,5 @@ module.exports = {
   getSellerOrders,
   updateOrderStatus,
   getAllOrders,
+  notifyOrderPlaced,
 };

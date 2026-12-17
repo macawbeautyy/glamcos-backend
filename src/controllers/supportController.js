@@ -199,4 +199,18 @@ const getConversations = asyncHandler(async (req, res) => {
   return ApiResponse.success(res, { conversations: convs, count: convs.length });
 });
 
-module.exports = { notifyAdmin, notifyUser, registerAdminDevice, getConversations };
+/** Push "Support replied" to the customer of a conversation (best effort). */
+async function notifyUserById(convId, message) {
+  const convDoc = await db.collection('support_conversations').doc(String(convId)).get();
+  const token = convDoc.exists ? convDoc.data()?.userPushToken : null;
+  if (!token || typeof token !== 'string') return 0;
+  const body = message.length > 100 ? message.slice(0, 97) + '...' : message;
+  await fetch('https://exp.host/--/api/v2/push/send', {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ to: token, title: '💬 MACAW Support replied', body, data: { screen: 'SupportChat', type: 'support_reply' }, sound: 'default', channelId: 'support', priority: 'high' }),
+  });
+  return 1;
+}
+
+module.exports = { notifyAdmin, notifyUser, registerAdminDevice, getConversations, notifyUserById };

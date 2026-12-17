@@ -2,6 +2,10 @@ const express = require('express');
 const router  = express.Router();
 const aiRoutes = require('./aiRoutes');
 
+// Record every admin change once its response is sent.
+router.use(require('../middleware/adminAudit'));
+
+router.use('/admin',      require('./adminRoutes'));
 router.use('/auth',       require('./authRoutes'));
 router.use('/categories', require('./categoryRoutes'));
 router.use('/services',   require('./serviceRoutes'));
@@ -14,6 +18,8 @@ router.use('/banners',    require('./bannerRoutes'));
 
 // ── Phase 2 routes ──────────────────────────────────────────────────────────
 router.use('/providers',  require('./providerRoutes'));
+router.use('/partner-applications', require('./partnerApplicationRoutes'));
+router.use('/partner-leads', require('./partnerLeadRoutes'));
 router.use('/service-areas', require('./serviceAreaRoutes'));
 router.use('/loyalty',    require('./loyaltyRoutes'));
 

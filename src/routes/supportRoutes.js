@@ -7,8 +7,8 @@ const { protect, authorize } = require('../middleware/auth');
 router.post('/notify',          protect, notifyAdmin);
 
 // Admin sends a reply → push Expo notification to user's device
-// No auth guard: called from admin panel which uses its own session token
-router.post('/notify-user',     notifyUser);
+// Admin replies only: this pushes a message to the customer's phone.
+router.post('/notify-user',     protect, authorize('admin', 'superadmin'), notifyUser);
 
 // Admin registers their device for push notifications
 router.post('/register-device', protect, authorize('admin', 'superadmin'), registerAdminDevice);

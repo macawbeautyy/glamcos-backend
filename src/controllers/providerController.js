@@ -27,6 +27,19 @@ const asyncHandler = require('../utils/asyncHandler');
 const { firestoreSet, firestoreIncrement, firestoreAdd } = require('../config/firebase');
 const { Notif } = require('../services/notifications');
 
+const AuditLog  = require('../models/AuditLog');
+
+async function auditProvider(req, action, providerId, meta = {}) {
+  try {
+    await AuditLog.create({
+      action, actor: req.user._id, actorRole: req.user.role,
+      targetType: 'Provider', targetId: String(providerId), meta, ip: req.ip,
+    });
+  } catch (err) {
+    console.warn('[audit] skipped:', err.message);
+  }
+}
+
 const PROVIDER_WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
 
 function validateWorkingHours(workingHours) {
@@ -58,6 +71,9 @@ function validateWorkingHours(workingHours) {
 
 const applyAsProvider = asyncHandler(async (req, res) => {
   const existing = await Provider.findOne({ user: req.user.id });
+  if (existing && existing.status === 'suspended') {
+    throw ApiError.forbidden('Your partner account is suspended. Contact support.');
+  }
   if (existing) {
     return ApiResponse.success(res, { data: existing, message: 'Application exists' });
   }
@@ -125,16 +141,17 @@ const submitKYC = asyncHandler(async (req, res) => {
 const submitBankDetails = asyncHandler(async (req, res) => {
   const { accountHolderName, bankName, accountNumber, ifscCode, accountType } = req.body;
 
-  const provider = await Provider.findOneAndUpdate(
-    { user: req.user.id },
-    {
-      bankDetails: { accountHolderName, bankName, accountNumber, ifscCode, accountType },
-      onboardingStep: 4,
-    },
-    { new: true }
-  );
-
-  if (!provider) throw ApiError.notFound('Provider application not found');
+  const existing = await Provider.findOne({ user: req.user.id }).select('bankDetails status');
+  if (!existing) throw ApiError.notFound('Provider application not found');
+  const changed = String(existing.bankDetails?.accountNumber || '') !== String(accountNumber || '')
+    || String(existing.bankDetails?.ifscCode || '').toUpperCase() !== String(ifscCode || '').toUpperCase();
+  const update = {
+    bankDetails: { accountHolderName, bankName, accountNumber, ifscCode, accountType, verified: changed ? false : Boolean(existing.bankDetails?.verified) },
+    onboardingStep: 4,
+  };
+  // A changed account is checked again, and payouts wait out a cooling-off period.
+  if (changed && existing.bankDetails?.accountNumber) update.bankDetailsChangedAt = new Date();
+  const provider = await Provider.findOneAndUpdate({ user: req.user.id }, update, { new: true });
 
   return ApiResponse.success(res, {
     data: provider,
@@ -222,19 +239,23 @@ const getProviderDashboard = asyncHandler(async (req, res) => {
     Booking.find({ provider: provider._id, createdAt: { $gte: today } })
       .populate('user', 'firstName lastName')
       .populate('service', 'name price')
+      .select('+money')
       .sort('date')
       .lean(),
     Booking.countDocuments({ provider: provider._id, status: 'pending' }),
+    // The partner's own earnings (older bookings without a split count in full).
     Booking.aggregate([
       { $match: { provider: provider._id, status: 'completed' } },
-      { $group: { _id: null, revenue: { $sum: '$amount' }, count: { $sum: 1 } } },
+      { $group: { _id: null, revenue: { $sum: { $ifNull: [{ $divide: ['$money.partnerEarningPaise', 100] }, '$amount'] } }, count: { $sum: 1 } } },
     ]),
   ]);
 
-  const todayData    = todayBookings.status === 'fulfilled' ? todayBookings.value : [];
-  const todayRevenue = todayData
+  const earningOf = (b) => (b.money?.partnerEarningPaise != null ? b.money.partnerEarningPaise / 100 : (b.amount || 0));
+  const todayRaw     = todayBookings.status === 'fulfilled' ? todayBookings.value : [];
+  const todayRevenue = Math.round(todayRaw
     .filter(b => b.status === 'completed')
-    .reduce((sum, b) => sum + (b.amount || 0), 0);
+    .reduce((sum, b) => sum + earningOf(b), 0) * 100) / 100;
+  const todayData = todayRaw.map(({ money: m, completionCode, ...b }) => ({ ...b, yourEarning: earningOf({ money: m, amount: b.amount }) }));
 
   return ApiResponse.success(res, {
     data: {
@@ -242,7 +263,7 @@ const getProviderDashboard = asyncHandler(async (req, res) => {
         displayName:   provider.displayName,
         rating:        provider.rating,
         isAvailable:   provider.isAvailable,
-        walletBalance: provider.walletBalance,
+        walletBalance: Math.round(provider.money?.balancePaise || 0) / 100,
       },
       today: {
         bookings: todayData,
@@ -274,23 +295,26 @@ const getProviderEarnings = asyncHandler(async (req, res) => {
   const bookings = await Booking.find({
     provider:  provider._id,
     status:    'completed',
-    createdAt: { $gte: from },
-  }).select('amount date createdAt').sort('createdAt').lean();
+    $or: [{ completedAt: { $gte: from } }, { completedAt: null, createdAt: { $gte: from } }],
+  }).select('amount date createdAt completedAt +money').sort('createdAt').lean();
 
+  // The partner's own earning on each job (older bookings have no split: full amount).
+  const earningOf = (b) => (b.money?.partnerEarningPaise != null ? b.money.partnerEarningPaise / 100 : (b.amount || 0));
   const byDay = {};
   bookings.forEach((b) => {
-    const day = new Date(b.createdAt).toISOString().slice(0, 10);
-    byDay[day] = (byDay[day] || 0) + (b.amount || 0);
+    const day = new Date(b.completedAt || b.createdAt).toISOString().slice(0, 10);
+    byDay[day] = (byDay[day] || 0) + earningOf(b);
   });
 
-  const chartData    = Object.entries(byDay).map(([date, revenue]) => ({ date, revenue }));
-  const totalRevenue = bookings.reduce((s, b) => s + (b.amount || 0), 0);
+  const round = (n) => Math.round(n * 100) / 100;
+  const chartData    = Object.entries(byDay).sort(([a], [b]) => a.localeCompare(b)).map(([date, revenue]) => ({ date, revenue: round(revenue) }));
+  const totalRevenue = round(bookings.reduce((s, b) => s + earningOf(b), 0));
 
   return ApiResponse.success(res, {
     data: {
-      totalRevenue,
+      totalRevenue,               // the partner's earnings in the period
       totalBookings: bookings.length,
-      walletBalance: provider.walletBalance,
+      walletBalance: Math.round(provider.money?.balancePaise || 0) / 100,
       chartData,
       period,
     },
@@ -369,6 +393,7 @@ const approveProvider = asyncHandler(async (req, res) => {
     console.warn('[Notif] providerApproved skipped:', notifErr.message);
   }
 
+  await auditProvider(req, 'provider.approve', provider._id);
   return ApiResponse.success(res, { data: provider, message: 'Provider approved' });
 });
 
@@ -396,14 +421,57 @@ const rejectProvider = asyncHandler(async (req, res) => {
     console.warn('[Notif] providerRejected skipped:', notifErr.message);
   }
 
+  await auditProvider(req, 'provider.reject', provider._id, { reason });
   return ApiResponse.success(res, { data: provider, message: 'Provider rejected' });
+});
+
+// ── Admin: Suspend / reactivate an approved partner ───────────────────────────
+
+const suspendProvider = asyncHandler(async (req, res) => {
+  const reason = String(req.body.reason || '').trim().slice(0, 500);
+  if (!reason) throw ApiError.badRequest('A reason is required to suspend a partner.');
+  const provider = await Provider.findOneAndUpdate(
+    { _id: req.params.id, status: { $in: ['active', 'approved'] } },
+    { status: 'suspended', suspensionReason: reason, suspendedAt: new Date(), isAvailable: false, isOnline: false },
+    { new: true },
+  );
+  if (!provider) throw ApiError.conflict('Only active partners can be suspended.');
+  await User.findByIdAndUpdate(provider.user, { provider_status: 'suspended', current_mode: 'user' });
+  await auditProvider(req, 'provider.suspend', provider._id, { reason });
+  return ApiResponse.success(res, { data: provider, message: 'Partner suspended' });
+});
+
+const reactivateProvider = asyncHandler(async (req, res) => {
+  const provider = await Provider.findOneAndUpdate(
+    { _id: req.params.id, status: 'suspended' },
+    { status: 'active', suspensionReason: null, suspendedAt: null },
+    { new: true },
+  );
+  if (!provider) throw ApiError.conflict('Only suspended partners can be reactivated.');
+  await User.findByIdAndUpdate(provider.user, { provider_status: 'approved' });
+  await auditProvider(req, 'provider.reactivate', provider._id);
+  return ApiResponse.success(res, { data: provider, message: 'Partner reactivated' });
+});
+
+// ── Admin: decision history for one partner ───────────────────────────────────
+
+const getProviderHistory = asyncHandler(async (req, res) => {
+  const provider = await Provider.findById(req.params.id).select('application');
+  if (!provider) throw ApiError.notFound('Provider not found');
+  const ids = [String(provider._id), ...(provider.application ? [String(provider.application)] : [])];
+  // Decisions only; raw request entries from the admin audit safety net stay in the full audit log.
+  const entries = await AuditLog.find({ targetId: { $in: ids }, action: { $not: /^(GET|POST|PUT|PATCH|DELETE) / } })
+    .sort({ createdAt: -1 }).limit(100)
+    .populate('actor', 'firstName lastName email')
+    .lean();
+  return ApiResponse.success(res, { data: entries });
 });
 
 // ── User: Get Provider Status (called on every app open) ──────────────────────
 
 const getProviderStatus = asyncHandler(async (req, res) => {
   const user     = await User.findById(req.user.id);
-  const provider = await Provider.findOne({ user: req.user.id }).select('status rejectionReason');
+  const provider = await Provider.findOne({ user: req.user.id }).select('status rejectionReason suspensionReason');
 
   return ApiResponse.success(res, {
     data: {
@@ -411,6 +479,8 @@ const getProviderStatus = asyncHandler(async (req, res) => {
       current_mode:           user?.current_mode    || 'user',
       provider_welcome_shown: user?.provider_welcome_shown || false,
       rejection_reason:       provider?.rejectionReason || null,
+      partner_status:         provider?.status || null,
+      suspension_reason:      provider?.suspensionReason || null,
     },
     message: 'Provider status fetched',
   });
@@ -637,6 +707,9 @@ module.exports = {
   getAllProviders,
   approveProvider,
   rejectProvider,
+  suspendProvider,
+  reactivateProvider,
+  getProviderHistory,
   getProviderStatus,
   switchMode,
   acknowledgeProviderWelcome,

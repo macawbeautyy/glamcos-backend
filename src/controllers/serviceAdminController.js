@@ -54,8 +54,49 @@ async function validateRecommendedAddOns(input, serviceId) {
  * @route   GET /api/v1/services/admin/all
  * @access  Private (Admin, Superadmin)
  */
+// Macaw's share per service: visible to finance and settings roles, changed by settings roles.
+const { hasPermission } = require('../config/adminPermissions');
+const canSeeShare = (user) => hasPermission(user, 'finance.view') || hasPermission(user, 'settings.manage');
+function cleanShare(value, user) {
+  if (value === undefined) return undefined;
+  if (!hasPermission(user, 'settings.manage')) throw ApiError.forbidden('Only people who manage settings can change the Macaw share.');
+  if (value === null || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n > 100) throw ApiError.badRequest('Macaw share must be between 0 and 100%.');
+  return Math.round(n * 100) / 100;
+}
+
+// Optional display fields the Admin Panel edits; checked and trimmed here.
+function optionalFields(body) {
+  const out = {};
+  const text = (v, max) => String(v ?? '').trim().slice(0, max);
+  if (body.shortDescription !== undefined) out.shortDescription = text(body.shortDescription, 200);
+  if (body.serviceType !== undefined) out.serviceType = text(body.serviceType, 60);
+  if (body.pressureLabel !== undefined) out.pressureLabel = text(body.pressureLabel, 60);
+  if (body.genderEligibility !== undefined) {
+    if (!['both', 'women', 'men'].includes(body.genderEligibility)) throw ApiError.badRequest('Choose who the service is for.');
+    out.genderEligibility = body.genderEligibility;
+  }
+  if (body.availableCities !== undefined) {
+    if (!Array.isArray(body.availableCities)) throw ApiError.badRequest('Cities must be a list.');
+    out.availableCities = [...new Set(body.availableCities.map((c) => text(c, 80)).filter(Boolean))].slice(0, 100);
+  }
+  if (body.isAvailable !== undefined) out.isAvailable = Boolean(body.isAvailable);
+  if (body.comparePrice !== undefined) {
+    if (body.comparePrice === null || body.comparePrice === '') out.comparePrice = null;
+    else {
+      const n = Number(body.comparePrice);
+      if (!Number.isFinite(n) || n < 0) throw ApiError.badRequest('MRP must be a positive number.');
+      out.comparePrice = n;
+    }
+  }
+  if (Array.isArray(body.images)) out.images = body.images.map((u) => text(u, 500)).filter(Boolean).slice(0, 10);
+  return out;
+}
+
 const getAllServicesAdmin = asyncHandler(async (req, res) => {
   const services = await Service.find()
+    .select(canSeeShare(req.user) ? '+commissionPercent' : '')
     .sort('-createdAt')
     .populate('category', 'name slug icon')
     .populate('provider', 'firstName lastName email')
@@ -104,8 +145,11 @@ const getPendingServices = asyncHandler(async (req, res) => {
 const createServiceAsAdmin = asyncHandler(async (req, res) => {
   const {
     name, description, category, price, duration,
-    thumbnail, image, tags, serviceArea, recommendedAddOns,
+    thumbnail, image, tags, serviceArea, recommendedAddOns, commissionPercent,
   } = req.body;
+  const share = cleanShare(commissionPercent, req.user);
+  const extra = optionalFields(req.body);
+  if (extra.comparePrice != null && extra.comparePrice < Number(price)) throw ApiError.badRequest('MRP must be equal to or higher than the price.');
 
   // Validate category
   const cat = await Category.findById(category);
@@ -126,6 +170,11 @@ const createServiceAsAdmin = asyncHandler(async (req, res) => {
     recommendedAddOns: recommendedAddOns === undefined
       ? []
       : await validateRecommendedAddOns(recommendedAddOns),
+    ...(share !== undefined ? { commissionPercent: share } : {}),
+    ...extra,
+    images:       extra.images?.length ? extra.images : (image ? [image] : []),
+    // New services stay hidden from customers until an admin publishes them.
+    isPublished:  false,
     status:       'active',    // auto-approved
     isActive:     true,
     isFeatured:   false,
@@ -151,10 +200,17 @@ const updateServiceAsAdmin = asyncHandler(async (req, res) => {
   const {
     name, description, category, price, duration,
     thumbnail, image, tags, serviceArea, isActive, isFeatured,
-    provider: requestedProvider, recommendedAddOns,
+    provider: requestedProvider, recommendedAddOns, commissionPercent,
   } = req.body;
 
   const updateData = {};
+  const share = cleanShare(commissionPercent, req.user);
+  if (share !== undefined) updateData.commissionPercent = share;
+  Object.assign(updateData, optionalFields(req.body));
+  if (updateData.comparePrice != null) {
+    const priceNow = price !== undefined ? Number(price) : (await Service.findById(req.params.id).select('price').lean())?.price;
+    if (priceNow != null && updateData.comparePrice < priceNow) throw ApiError.badRequest('MRP must be equal to or higher than the price.');
+  }
   if (name        !== undefined) updateData.name        = name;
   if (description !== undefined) updateData.description = description;
   if (category    !== undefined) {
@@ -187,7 +243,8 @@ const updateServiceAsAdmin = asyncHandler(async (req, res) => {
     req.params.id,
     updateData,
     { new: true, runValidators: true }
-  ).populate('category', 'name slug')
+  ).select(canSeeShare(req.user) ? '+commissionPercent' : '')
+   .populate('category', 'name slug')
    .populate('recommendedAddOns', 'name price duration thumbnail images');
 
   if (!service) throw ApiError.notFound('Service not found');
@@ -196,6 +253,29 @@ const updateServiceAsAdmin = asyncHandler(async (req, res) => {
     data: service,
     message: 'Service updated successfully',
   });
+});
+
+/** Show or hide a service for customers. @route POST /services/admin/:id/publish|unpublish */
+const setPublished = (isPublished) => asyncHandler(async (req, res) => {
+  const service = await Service.findByIdAndUpdate(req.params.id, { isPublished }, { new: true })
+    .select(canSeeShare(req.user) ? '+commissionPercent' : '')
+    .populate('category', 'name slug');
+  if (!service) throw ApiError.notFound('Service not found');
+  return ApiResponse.success(res, { data: service, message: isPublished ? 'Service published' : 'Service hidden from customers' });
+});
+const publishServiceAsAdmin = setPublished(true);
+const unpublishServiceAsAdmin = setPublished(false);
+
+/** Copy a service as a hidden draft. @route POST /services/admin/:id/duplicate */
+const duplicateServiceAsAdmin = asyncHandler(async (req, res) => {
+  const original = await Service.findById(req.params.id).select('+commissionPercent').lean();
+  if (!original) throw ApiError.notFound('Service not found');
+  const {
+    _id, id, slug, createdAt, updatedAt, rating, totalReviews, totalBookings, approvedAt, approvedBy, __v, ...copy
+  } = original;
+  const service = await Service.create({ ...copy, name: `${original.name} (copy)`.slice(0, 100), isPublished: false });
+  await service.populate('category', 'name slug');
+  return ApiResponse.created(res, { data: service, message: 'Service duplicated as a hidden draft' });
 });
 
 /**
@@ -253,6 +333,9 @@ const rejectService = asyncHandler(async (req, res) => {
 });
 
 module.exports = {
+  publishServiceAsAdmin,
+  unpublishServiceAsAdmin,
+  duplicateServiceAsAdmin,
   getAllServicesAdmin,
   getPendingServices,
   createServiceAsAdmin,

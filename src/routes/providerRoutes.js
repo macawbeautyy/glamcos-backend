@@ -15,6 +15,9 @@ const {
   getAllProviders,
   approveProvider,
   rejectProvider,
+  suspendProvider,
+  reactivateProvider,
+  getProviderHistory,
   getProviderStatus,
   switchMode,
   acknowledgeProviderWelcome,
@@ -50,6 +53,14 @@ router.put('/services',            protect, requireProvider, updateServicesOffer
 router.get('/dashboard',           protect, requireProvider, getProviderDashboard);
 router.get('/earnings',            protect, requireProvider, getProviderEarnings);
 
+// Money with Macaw: balance, payouts, paying dues or a security deposit.
+const partnerMoneyCtl = require('../controllers/partnerMoneyController');
+router.get('/money',               protect, requireProvider, partnerMoneyCtl.getMyMoney);
+router.post('/money/pay-order',    protect, requireProvider, partnerMoneyCtl.createPaymentOrder);
+router.post('/money/pay-verify',   protect, requireProvider, partnerMoneyCtl.verifyPayment);
+router.post('/money/pay-link',     protect, requireProvider, partnerMoneyCtl.createPaymentLink);
+router.post('/money/pay-check',    protect, requireProvider, partnerMoneyCtl.checkPaymentLink);
+
 // ── Portfolio ──────────────────────────────────────────────────────────────────
 router.post('/portfolio',          protect, requireProvider, portfolioUpload.single('image'), uploadPortfolioImage);
 router.delete('/portfolio/:index', protect, requireProvider, deletePortfolioImage);
@@ -68,6 +79,9 @@ router.get('/admin/all',           protect, authorize('admin', 'superadmin'), ge
 // Approve / Reject
 router.put('/admin/:id/approve',   protect, authorize('admin', 'superadmin'), approveProvider);
 router.put('/admin/:id/reject',    protect, authorize('admin', 'superadmin'), rejectProvider);
+router.put('/admin/:id/suspend',    protect, authorize('admin', 'superadmin'), suspendProvider);
+router.put('/admin/:id/reactivate', protect, authorize('admin', 'superadmin'), reactivateProvider);
+router.get('/admin/:id/history',    protect, authorize('admin', 'superadmin'), getProviderHistory);
 router.put('/admin/:id/service-areas', protect, authorize('admin', 'superadmin'), assignProviderServiceAreas);
 
 module.exports = router;

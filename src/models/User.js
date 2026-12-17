@@ -33,6 +33,8 @@ const UserSchema = new mongoose.Schema(
       trim: true,
       match: [/^\S+@\S+\.\S+$/, 'Please provide a valid email'],
     },
+    // Customer's fixed 4-digit service code (see services/serviceCode.js).
+    serviceCode: { type: String, select: false },
     phone: {
       type: String,
       unique: true,
@@ -105,11 +107,22 @@ const UserSchema = new mongoose.Schema(
       default: 'active',
     },
 
+    // --- Admin Panel staff (role admin / superadmin) ---
+    // An admin with no adminRole keeps full access (legacy) until a Super
+    // Admin assigns one. See config/adminPermissions.js.
+    adminRole:           { type: mongoose.Schema.Types.ObjectId, ref: 'AdminRole', default: null },
+    department:          { type: String, trim: true, maxlength: 60, default: null },
+    // Bumped to sign a staff member out everywhere (role change, deactivation).
+    adminSessionVersion: { type: Number, default: 0 },
+    failedLoginCount:    { type: Number, default: 0, select: false },
+    lockUntil:           { type: Date, default: null, select: false },
+    staffCreatedBy:      { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+
     // --- Dual-Role System ---
     // Tracks where the user is in the provider onboarding funnel
     provider_status: {
       type: String,
-      enum: ['none', 'pending', 'approved', 'rejected'],
+      enum: ['none', 'pending', 'approved', 'rejected', 'suspended'],
       default: 'none',
     },
     // Which mode the user is currently operating in
@@ -288,6 +301,15 @@ UserSchema.methods.matchPassword = async function (enteredPassword) {
 /**
  * Generate signed JWT access token
  */
+// Admin Panel session: short-lived, and void once adminSessionVersion changes.
+UserSchema.methods.getAdminToken = function () {
+  return jwt.sign(
+    { id: this._id, role: this.role, adm: 1, sv: this.adminSessionVersion || 0 },
+    config.jwt.secret,
+    { expiresIn: config.jwt.adminExpire }
+  );
+};
+
 UserSchema.methods.getSignedToken = function () {
   return jwt.sign(
     {

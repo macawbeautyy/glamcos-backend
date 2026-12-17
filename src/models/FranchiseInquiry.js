@@ -18,4 +18,7 @@ const franchiseInquirySchema = new mongoose.Schema({
   user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true });
 
+// Every enquiry also lands in the CRM (src/services/crm.js).
+require('../services/crm').attachSource(franchiseInquirySchema, 'franchise');
+
 module.exports = mongoose.model('FranchiseInquiry', franchiseInquirySchema);

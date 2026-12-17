@@ -42,6 +42,19 @@ const providerSchema = new mongoose.Schema(
       accountType:       { type: String, enum: ['savings', 'current'], default: 'savings' },
       verified:          { type: Boolean, default: false },
     },
+    // Payouts wait a cooling-off period after bank details change.
+    bankDetailsChangedAt: { type: Date, default: null },
+
+    // Running money position with Macaw, in paise (see services/partnerMoney.js
+    // and PartnerLedgerEntry, which is the record these totals summarise).
+    //   balance  = earnings - dues - payouts + dues paid (can go below 0)
+    //   deposit  = refundable security deposit
+    //   reserved = Macaw's share of accepted pay-after-service jobs not done yet
+    money: {
+      balancePaise:  { type: Number, default: 0 },
+      depositPaise:  { type: Number, default: 0 },
+      reservedPaise: { type: Number, default: 0 },
+    },
 
     // ── Status ─────────────────────────────────────────────────────────────
     status: {
@@ -55,6 +68,10 @@ const providerSchema = new mongoose.Schema(
       default: 1, // 1-5
     },
     rejectionReason: { type: String },
+    suspensionReason: { type: String },
+    suspendedAt:     { type: Date },
+    // The PartnerApplication this profile was approved from (new onboarding).
+    application:     { type: mongoose.Schema.Types.ObjectId, ref: 'PartnerApplication', default: null },
     approvedBy:      { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     approvedAt:      { type: Date },
 

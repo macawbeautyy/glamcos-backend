@@ -58,6 +58,32 @@ const BookingSchema = new mongoose.Schema({
   razorpayPaymentId: { type: String },
   razorpaySignature: { type: String },
   cancelReason: { type: String },
+  cancelledBy: { type: String, enum: ['customer', 'partner', 'admin', 'system', null], default: null },
+
+  // Online-payment bookings are not sent to partners until paid.
+  awaitingPayment: { type: Boolean, default: false },
+
+  // Money split fixed when the booking is made (services/partnerMoney.js), so a
+  // later change to a service's % never changes an existing booking. Hidden
+  // from customer responses; partners only ever see partnerEarningPaise.
+  money: {
+    type: {
+      grossPaise:          { type: Number, default: 0 },
+      platformSharePaise:  { type: Number, default: 0 },
+      partnerEarningPaise: { type: Number, default: 0 },
+      reservedPaise:       { type: Number, default: 0 },   // cover held for a pay-after-service job
+      settledAs:           { type: String, enum: ['online', 'cash', null], default: null },
+      settledAt:           { type: Date, default: null },
+    },
+    select: false,
+    default: undefined,
+  },
+  // Customer gives this to the partner to finish the job (when switched on).
+  completionCode: { type: String, select: false },
+  completionCodeAttempts: { type: Number, default: 0, select: false },
+  completedAt: { type: Date },
+  refundStatus: { type: String, enum: ['none', 'pending', 'refunded'], default: 'none' },
+  refundReference: { type: String },
   // Customer GPS at time of booking — used for nearest-provider matching
   userLocation: {
     type:        { type: String, enum: ['Point'] },

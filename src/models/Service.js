@@ -73,6 +73,9 @@ const ServiceSchema = new mongoose.Schema(
       required: [true, 'Duration is required'],
       min: [5, 'Duration must be at least 5 minutes'],
     },
+    // Short labels shown with the service, e.g. "Deep tissue", "Medium pressure".
+    serviceType: { type: String, trim: true, maxlength: 60, default: '' },
+    pressureLabel: { type: String, trim: true, maxlength: 60, default: '' },
     genderEligibility: {
       type: String,
       enum: ['both', 'women', 'men'],
@@ -109,6 +112,10 @@ const ServiceSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+
+    // Macaw's share of this service's price, in %. Admin only: never sent to
+    // customer or partner apps (select: false). null = not set (0%).
+    commissionPercent: { type: Number, min: 0, max: 100, default: null, select: false },
 
     // ---- Tags & Search ----
     tags: {

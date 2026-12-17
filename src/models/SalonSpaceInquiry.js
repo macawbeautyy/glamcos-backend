@@ -16,4 +16,7 @@ const salonSpaceInquirySchema = new mongoose.Schema({
   user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
 }, { timestamps: true });
 
+// Every enquiry also lands in the CRM (src/services/crm.js).
+require('../services/crm').attachSource(salonSpaceInquirySchema, 'salon_space');
+
 module.exports = mongoose.model('SalonSpaceInquiry', salonSpaceInquirySchema);

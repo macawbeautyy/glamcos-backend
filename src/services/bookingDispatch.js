@@ -3,6 +3,7 @@ const Provider = require('../models/Provider');
 const { Notif } = require('./notifications');
 const logger = require('../utils/logger');
 const { distanceMetres, isMissingGeoIndexError } = require('../utils/geo');
+const { coverFilter } = require('./partnerMoney');
 
 const DISPATCH_RADII_KM = [1, 5, 20];
 const FREE_TEST_TAG = 'free-test-booking';
@@ -25,6 +26,7 @@ async function dispatchBooking(booking, payload, {
   eligibleProviderIds,
   eligibleServiceIds,
   startStage = 0,
+  cashSharePaise = 0,
 } = {}) {
   const coordinates = booking.userLocation?.coordinates;
   if (!Array.isArray(coordinates) || coordinates.length !== 2 ||
@@ -54,6 +56,8 @@ async function dispatchBooking(booking, payload, {
     },
   };
   if (serviceIds.length) providerFilter.servicesOffered = { $all: serviceIds };
+  // Pay-after-service jobs go only to partners whose cover holds Macaw's share.
+  Object.assign(providerFilter, coverFilter(cashSharePaise));
   if (eligibleProviderIds) {
     providerFilter._id = { $in: eligibleProviderIds };
   }

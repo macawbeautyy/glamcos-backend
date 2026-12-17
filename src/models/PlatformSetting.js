@@ -21,6 +21,40 @@ const PlatformSettingSchema = new mongoose.Schema(
     // Future: 'manual' | 'razorpay_route'
     settlementMode: { type: String, enum: ['manual', 'razorpay_route'], default: 'manual' },
 
+    // Partner onboarding: which documents an applicant must upload, and the
+    // version of the partner terms they accept. Empty = use the defaults in
+    // config/partnerOnboarding.js. Edited from the Admin Panel.
+    partnerOnboarding: {
+      documents: [{
+        _id:      false,
+        key:      { type: String, required: true, trim: true },
+        label:    { type: String, required: true, trim: true },
+        hint:     { type: String, trim: true, default: '' },
+        required: { type: Boolean, default: true },
+        active:   { type: Boolean, default: true },
+      }],
+      termsVersion: { type: String, trim: true, default: '' },
+      termsUrl:     { type: String, trim: true, default: '' },
+      supportPhone: { type: String, trim: true, default: '' },
+      supportEmail: { type: String, trim: true, default: '' },
+      // When on, only numbers with an approved "Become a Macaw Professional"
+      // request (or an existing application/partner account) can start in
+      // the Partner app. null = not set yet = on.
+      inviteOnly:   { type: Boolean, default: null },
+    },
+
+    // Partner money rules for service bookings (Admin Panel > Settings).
+    partnerMoney: {
+      holdDays:                  { type: Number, default: 3, min: 0, max: 30 },
+      minimumReservePaise:       { type: Number, default: 0, min: 0 },
+      suggestedDepositPaise:     { type: Number, default: 200000, min: 0 },
+      minPayoutPaise:            { type: Number, default: 10000, min: 0 },
+      bankChangeCooldownHours:   { type: Number, default: 48, min: 0, max: 720 },
+      requireCompletionCode:     { type: Boolean, default: false },
+      unpaidOnlineCancelMinutes: { type: Number, default: 30, min: 5, max: 1440 },
+      partnerReleaseCutoffHours: { type: Number, default: 2, min: 0, max: 48 },
+    },
+
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   },
   { timestamps: true }

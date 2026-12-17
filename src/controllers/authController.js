@@ -141,15 +141,35 @@ const login = asyncHandler(async (req, res) => {
     throw ApiError.badRequest('Please provide email and password');
   }
 
-  const user = await User.findOne({ email }).select('+password');
+  const user = await User.findOne({ email }).select('+password +failedLoginCount +lockUntil');
 
   if (!user) {
     throw ApiError.unauthorized('Invalid email or password');
   }
 
+  // Staff accounts get the same lockout here as on the Admin Panel sign-in,
+  // so this form cannot be used to guess an admin password.
+  const staff = ['admin', 'superadmin'].includes(user.role);
+  if (staff && user.lockUntil && user.lockUntil > new Date()) {
+    throw ApiError.tooMany('Too many wrong attempts. Please try again later.');
+  }
+
   const isMatch = await user.matchPassword(password);
   if (!isMatch) {
+    if (staff) {
+      const { MAX_FAILED_LOGINS } = require('./adminTeamController');
+      const count = (user.failedLoginCount || 0) + 1;
+      await User.updateOne({ _id: user._id }, {
+        $set: count >= MAX_FAILED_LOGINS
+          ? { failedLoginCount: 0, lockUntil: new Date(Date.now() + 15 * 60000) }
+          : { failedLoginCount: count },
+      });
+      require('../utils/audit').audit(req, 'auth.login', { actor: user, result: 'failure', reason: 'wrong password' });
+    }
     throw ApiError.unauthorized('Invalid email or password');
+  }
+  if (staff && (user.failedLoginCount || user.lockUntil)) {
+    await User.updateOne({ _id: user._id }, { $set: { failedLoginCount: 0, lockUntil: null } });
   }
 
   if (user.status === 'suspended') {
@@ -688,6 +708,14 @@ const getAllUsers = asyncHandler(async (req, res) => {
     .limit(Number(limit))
     .lean();
 
+  // Full phone numbers and emails only for staff allowed to see them.
+  const { hasPermission } = require('../config/adminPermissions');
+  if (!hasPermission(req.user, 'customers.reveal')) {
+    const maskPhone = (p) => (p ? `${String(p).slice(0, -10)}******${String(p).slice(-4)}` : p);
+    const maskEmail = (e) => (e ? String(e).replace(/^(.)[^@]*(@.*)$/, '$1***$2') : e);
+    for (const u of users) { u.phone = maskPhone(u.phone); u.email = maskEmail(u.email); u.masked = true; }
+  }
+
   return ApiResponse.success(res, {
     data: {
       users,
@@ -1116,4 +1144,9 @@ module.exports = {
   deleteAccount,
   adminDeleteUser,
   getInstallsAnalytics,
+  // Shared with partner onboarding (partnerApplicationController)
+  normalizeE164Phone,
+  createPhoneOtpChallenge,
+  consumePhoneOtpChallenge,
+  sendTokenResponse,
 };

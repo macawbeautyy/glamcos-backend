@@ -68,10 +68,14 @@ const changePasswordValidation = validate([
 // ── Public Routes ─────────────────────────────────────────────────────────────
 router.post('/register',       authLimiter, registerValidation, register);
 router.post('/login',          authLimiter, loginValidation,    login);
+router.post('/admin/login',    authLimiter, require('../controllers/adminTeamController').adminLogin);
 router.post('/refresh-token',  authLimiter, refreshToken);
 router.post('/forgot-password',authLimiter, forgotPassword);
 router.post('/reset-password', authLimiter, resetPassword);
 router.post('/firebase',       authLimiter, firebaseLogin);
+// Signs the app in to Firebase as this Macaw account, so Firestore rules can
+// check that people only read their own chats.
+router.post('/firebase-custom-token', protect, require('../controllers/firebaseTokenController').createCustomToken);
 router.post('/whatsapp/send-otp', authLimiter, sendWhatsAppLoginOtp);
 router.post('/whatsapp/verify-otp', authLimiter, verifyWhatsAppLoginOtp);
 

@@ -340,6 +340,48 @@ function uniqueSlotsByTime(context, date) {
     .map(([time, providerCount]) => ({ slot: time, time, providerCount, available: true }));
 }
 
+const partnerMoney = require('../services/partnerMoney');
+
+const ACTIVE_FOR_CUSTOMER_CODE = ['confirmed', 'in-progress', 'reached'];
+const serviceCode = require('../services/serviceCode');
+const rupees = (paise) => Math.round(Number(paise || 0)) / 100;
+
+/**
+ * What a partner sees of a booking. Open requests (not yet theirs) hide the
+ * customer's phone, surname and exact address; finished jobs hide the phone.
+ * Partners see their own earning, never Macaw's share.
+ */
+function forPartner(booking, providerId) {
+  const b = booking.toObject ? booking.toObject() : { ...booking };
+  const mine = b.provider && String(b.provider._id || b.provider) === String(providerId);
+  const earning = b.money?.partnerEarningPaise;
+  const cashJob = b.paymentStatus !== 'paid';
+  delete b.money;
+  delete b.completionCode;
+  delete b.completionCodeAttempts;
+  delete b.notifiedProviders;
+  delete b.declinedBy;
+  if (earning != null) b.yourEarning = rupees(earning);
+  else if (b.amount != null) b.yourEarning = b.amount;
+  if (b.amount != null) b.collectFromCustomer = cashJob ? b.amount : 0;
+  if (b.user && typeof b.user === 'object') {
+    b.user = { ...b.user };
+    if (!mine) {
+      delete b.user.phone;
+      delete b.user.lastName;
+      if (b.homeAddress) b.homeAddress = String(b.homeAddress).split(',').slice(-2).join(',').trim();
+      if (b.address) b.address = String(b.address).split(',').slice(-2).join(',').trim();
+    } else if (['completed', 'cancelled'].includes(b.status)) {
+      delete b.user.phone;
+    }
+  }
+  return b;
+}
+
+/** Customer: their fixed service code, and changing it. */
+exports.getMyServiceCode = asyncHandler(async (req, res) => ok(res, { code: await serviceCode.codeFor(req.user._id) }, 'Service code'));
+exports.changeMyServiceCode = asyncHandler(async (req, res) => ok(res, { code: await serviceCode.changeCode(req.user._id) }, 'Service code changed'));
+
 exports.getAvailability = asyncHandler(async (req, res) => {
   const context = await getAvailabilityContext(req.query);
   const slots = uniqueSlotsByTime(context, context.date);
@@ -502,9 +544,19 @@ exports.createBooking = asyncHandler(async (req, res) => {
     }
   }
 
+  // Fix the money split now, so later changes to a service's share never
+  // change this booking. Online bookings wait for payment before partners see them.
+  const money = await partnerMoney.computeSplit(
+    selection.items.map((item) => ({ serviceId: item.service._id, unitPrice: item.unitPrice, quantity: item.quantity })),
+    bookingAmount,
+  );
+  const awaitingPayment = paymentMode === 'pay_online' && bookingAmount > 0;
+
   let booking;
   try {
     booking = await Booking.create({
+    money: { ...money, reservedPaise: 0, settledAs: null, settledAt: null },
+    awaitingPayment,
     ...(groupedRequest ? { _id: bookingId, requestFingerprint } : {}),
     user: req.user._id,
     service: primaryService._id,
@@ -562,7 +614,8 @@ exports.createBooking = asyncHandler(async (req, res) => {
   } catch (e) { logger.warn('[Booking] User notification failed:', e.message); }
 
   // ── Nearest-provider matching ───────────────────────────────────────────
-  try {
+  // Online bookings are sent to partners once paid (paymentController).
+  if (!awaitingPayment) try {
     let providers = [];
     const locationLat = req.body.latitude ?? userLat;
     const locationLng = req.body.longitude ?? userLng;
@@ -572,6 +625,8 @@ exports.createBooking = asyncHandler(async (req, res) => {
     const providerServiceFilter = providerServiceIds.length
       ? { servicesOffered: { $all: providerServiceIds } }
       : {};
+    // Pay-after-service: only partners who can cover Macaw's share get it.
+    const cashCover = partnerMoney.coverFilter(money.platformSharePaise);
     const payload = {
       bookingId: booking._id.toString(),
       serviceName: groupedRequest
@@ -590,6 +645,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
     } else if (selectedServiceMode === 'home' && booking.userLocation?.coordinates?.length === 2) {
       await dispatchBooking(booking, payload, {
         eligibleServiceIds: providerServiceIds,
+        cashSharePaise: money.platformSharePaise,
       });
     } else if (groupedRequest) {
       providers = await Provider.find({
@@ -597,6 +653,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
         isAvailable: true,
         status: { $in: ['active', 'approved'] },
         ...providerServiceFilter,
+        ...cashCover,
       }).select('user').lean();
       logger.info(`[Booking] No GPS — notifying all ${providers.length} online providers`);
     } else if (selectedServiceMode === 'home' && locationLat != null && locationLng != null) {
@@ -606,6 +663,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
         isAvailable: true,
         status: 'active',
         ...providerServiceFilter,
+        ...cashCover,
         location: { $near: { $geometry: { type: 'Point', coordinates: [lng, lat] }, $maxDistance: 20_000 } },
       }).select('user displayName').lean();
     } else {
@@ -614,6 +672,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
         isAvailable: true,
         status: 'active',
         ...providerServiceFilter,
+        ...cashCover,
       }).select('user').lean();
       logger.info(`[Booking] No GPS — notifying all ${providers.length} online providers`);
     }
@@ -635,12 +694,18 @@ exports.getUserBookings = asyncHandler(async (req, res) => {
   const filter = { user: req.user._id };
   if (status) filter.status = status;
   const bookings = await Booking.find(filter)
+    .select('+completionCode')
     .populate('service', 'name price image images duration category')
     .populate('services.service', 'name price image images duration category')
     .populate('stylist', 'name profileImage rating')
     .populate('provider', 'displayName avatar rating')
     .sort({ createdAt: -1 }).limit(+limit).skip((+page - 1) * +limit);
-  return ok(res, bookings, 'Bookings fetched');
+  const out = bookings.map((b) => {
+    const o = b.toObject();
+    if (!ACTIVE_FOR_CUSTOMER_CODE.includes(o.status)) delete o.completionCode;
+    return o;
+  });
+  return ok(res, out, 'Bookings fetched');
 });
 
 exports.getProviderBookings = asyncHandler(async (req, res) => {
@@ -653,9 +718,9 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
       .populate('service', 'name price image duration category')
       .populate('services.service', 'name price image duration category')
       .populate('provider', 'displayName avatar')
-      .select('+homeAddress +userLocation +address +serviceMode +notes')
+      .select('+homeAddress +userLocation +address +serviceMode +notes +money')
       .sort({ createdAt: -1 }).limit(50);
-    return ok(res, assignedBookings, 'Provider bookings fetched');
+    return ok(res, assignedBookings.map((b) => forPartner(b, provider._id)), 'Provider bookings fetched');
   }
 
   const testServices = await Service.find({ tags: FREE_TEST_TAG })
@@ -666,8 +731,10 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
   const pendingBase = {
     provider: null,
     status: 'pending',
+    awaitingPayment: { $ne: true },
     declinedBy: { $ne: provider._id },
   };
+  const cover = partnerMoney.position(provider).coverPaise;
   const serviceFilters = testServiceIds.length
     ? [
         { service: { $nin: testServiceIds } },
@@ -680,7 +747,7 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
       .populate('service', 'name price image duration category')
       .populate('services.service', 'name price image duration category')
       .populate('provider', 'displayName avatar')
-      .select('+homeAddress +userLocation +address +serviceMode +notes');
+      .select('+homeAddress +userLocation +address +serviceMode +notes +money');
     if (!near) query = query.sort({ createdAt: -1 });
     return query.limit(limit).lean();
   };
@@ -742,6 +809,8 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
         );
         if (!standardServiceIds.every((serviceId) => offeredServiceIds.has(serviceId))) return false;
       }
+      // Pay-after-service requests they can't cover go to other partners.
+      if (booking.paymentStatus !== 'paid' && (booking.money?.platformSharePaise || 0) > cover) return false;
       if (booking.serviceMode !== 'home' || !hasProviderLocation) return true;
       if (booking.dispatchStage != null && booking.dispatchStage < 1) return false;
       const coordinates = booking.userLocation?.coordinates;
@@ -757,7 +826,8 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
     });
   const bookings = [...assignedBookings, ...homePendingBookings]
     .sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
-    .slice(0, 50);
+    .slice(0, 50)
+    .map((b) => forPartner(b, provider._id));
   return ok(res, bookings, 'Provider bookings fetched');
 });
 
@@ -775,6 +845,9 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
   const pendingBooking = await Booking.findById(req.params.id);
   if (!pendingBooking || pendingBooking.status !== 'pending' ||
       (pendingBooking.provider && pendingBooking.provider.toString() !== provider._id.toString())) {
+    throw ApiError.notFound('Booking not found, already assigned, or not pending');
+  }
+  if (pendingBooking.awaitingPayment) {
     throw ApiError.notFound('Booking not found, already assigned, or not pending');
   }
   const requestedServiceIds = (pendingBooking.services || [])
@@ -838,19 +911,30 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
     throw ApiError.conflict('This provider already has a booking that overlaps this time.');
   }
 
+  // Pay-after-service: hold Macaw's share against what the partner has with Macaw.
+  const covered = await partnerMoney.reserveCover(provider._id, pendingBooking._id);
+  if (!covered) {
+    if (!slotReservation.existing) {
+      await releaseProviderTime(provider._id, pendingBooking.date, pendingBooking._id).catch(() => {});
+    }
+    throw ApiError.forbidden('To take pay-after-service bookings, clear your dues or add a security deposit in Earnings.');
+  }
+
   const booking = await Booking.findOneAndUpdate(
     {
       _id: req.params.id,
       status: 'pending',
+      awaitingPayment: { $ne: true },
       declinedBy: { $ne: provider._id },
       $or: [{ provider: null }, { provider: provider._id }],
     },
-    { provider: provider._id, status: 'confirmed' }, { new: true }
+    { provider: provider._id, status: 'confirmed', completionCode: await serviceCode.codeFor(pendingBooking.user), completionCodeAttempts: 0 }, { new: true }
   ).populate('user', 'firstName lastName phone')
    .populate('service', 'name price duration image')
    .populate('services.service', 'name price duration image')
    .populate('provider', 'displayName avatar');
   if (!booking) {
+    await partnerMoney.releaseCover(pendingBooking._id, provider._id).catch(() => {});
     if (!slotReservation.existing) {
       await releaseProviderTime(provider._id, pendingBooking.date, pendingBooking._id).catch(() => {});
     }
@@ -863,7 +947,9 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
       date: booking.date,
     });
   } catch (_) {}
-  return ok(res, booking, 'Booking accepted');
+  const bookingMoney = await partnerMoney.moneyOf(booking._id);
+  const plain = typeof booking.toObject === 'function' ? booking.toObject() : booking;
+  return ok(res, forPartner({ ...plain, money: bookingMoney }, provider._id), 'Booking accepted');
 });
 
 const REACHED_RADIUS_M = 50; // metres — provider must be within 50 m of user
@@ -920,11 +1006,29 @@ exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
     }
   }
 
+  if (status === 'completed') {
+    const cfg = await partnerMoney.settings();
+    // With the setting on, the code is required; with it off, a code that is
+    // sent is still checked (and counted), so guessing never helps.
+    const given = String(req.body.completionCode || '').trim();
+    if (cfg.requireCompletionCode || given) {
+      const result = await serviceCode.checkCode(currentBooking._id, given);
+      if (!result.ok) {
+        if (result.locked) throw ApiError.tooMany('Too many wrong codes. Please call Macaw support to finish this job.');
+        throw ApiError.badRequest(given
+          ? `That code is wrong. ${result.left} ${result.left === 1 ? 'try' : 'tries'} left. Ask the customer for the code in their Macaw app.`
+          : 'Ask the customer for the 4-digit code shown in their app to finish this job.');
+      }
+    }
+  }
+
   const expectedStatusFilter = expectedStatuses.length === 1
     ? expectedStatuses[0]
     : { $in: expectedStatuses };
   const booking = await Booking.findOneAndUpdate(
-    { _id: req.params.id, provider: provider._id, status: expectedStatusFilter }, { status }, { new: true }
+    { _id: req.params.id, provider: provider._id, status: expectedStatusFilter },
+    status === 'completed' ? { status, completedAt: new Date() } : { status },
+    { new: true }
   ).populate('user', 'firstName lastName phone')
    .populate('service', 'name price')
    .populate('services.service', 'name price duration');
@@ -932,6 +1036,7 @@ exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
 
   if (status === 'completed') {
     await releaseProviderTimeSafely(provider._id, currentBooking.date, currentBooking._id);
+    await partnerMoney.settleCompletedBooking(booking._id);
     Notif.serviceCompleted(booking.user._id, {
       bookingId: booking._id,
       serviceName: bookingServiceName(booking),
@@ -950,7 +1055,9 @@ exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
       data:  { bookingId: booking._id.toString() },
     }).catch(() => {});
   }
-  return ok(res, booking, 'Booking marked as ' + status);
+  const bookingMoney = await partnerMoney.moneyOf(booking._id);
+  const plain = typeof booking.toObject === 'function' ? booking.toObject() : booking;
+  return ok(res, forPartner({ ...plain, money: bookingMoney }, provider._id), 'Booking marked as ' + status);
 });
 
 exports.assignProvider = asyncHandler(async (req, res) => {
@@ -975,9 +1082,19 @@ exports.assignProvider = asyncHandler(async (req, res) => {
   if (!slotReservation.reserved) {
     throw ApiError.conflict('This provider already has a booking that overlaps this time.');
   }
+  if (pendingBooking.provider && String(pendingBooking.provider) !== String(provider._id)) {
+    await partnerMoney.releaseCover(pendingBooking._id, pendingBooking.provider);
+  }
+  const covered = await partnerMoney.reserveCover(provider._id, pendingBooking._id);
+  if (!covered && !req.body.overrideCover) {
+    if (!slotReservation.existing) {
+      await releaseProviderTime(provider._id, pendingBooking.date, pendingBooking._id).catch(() => {});
+    }
+    throw ApiError.conflict('This partner does not have enough with Macaw to cover a pay-after-service booking. Choose another partner, or assign anyway (overrideCover).');
+  }
   const booking = await Booking.findOneAndUpdate(
     { _id: pendingBooking._id, provider: pendingBooking.provider || null, status: pendingBooking.status },
-    { provider: providerId, status: 'confirmed' },
+    { provider: providerId, status: 'confirmed', awaitingPayment: false, ...(pendingBooking.status === 'pending' ? { completionCode: await serviceCode.codeFor(pendingBooking.user), completionCodeAttempts: 0 } : {}) },
     { new: true }
   ).populate('user', 'firstName lastName phone')
    .populate('service', 'name price')
@@ -1002,6 +1119,15 @@ exports.rejectBooking = asyncHandler(async (req, res) => {
   const booking = await Booking.findById(req.params.id);
   if (!booking) throw ApiError.notFound('Booking not found');
   if (booking.status === 'confirmed' && booking.provider?.toString() === provider._id.toString()) {
+    // Close to the visit the customer can't easily be re-matched: support handles it.
+    const cfg = await partnerMoney.settings();
+    const startMinute = parseTime(booking.time);
+    const today = getTodayAndTime();
+    const dayGap = (Date.parse(`${booking.date}T00:00:00Z`) - Date.parse(`${today.date}T00:00:00Z`)) / 864e5;
+    const minutesToStart = dayGap * 1440 + (startMinute ?? 0) - today.minutes;
+    if (Number.isFinite(minutesToStart) && minutesToStart < cfg.partnerReleaseCutoffHours * 60) {
+      throw ApiError.badRequest(`You can't drop a booking less than ${cfg.partnerReleaseCutoffHours} hours before it starts. Please contact Macaw support.`);
+    }
     const released = await Booking.findOneAndUpdate(
       { _id: booking._id, provider: provider._id, status: 'confirmed' },
       {
@@ -1012,7 +1138,8 @@ exports.rejectBooking = asyncHandler(async (req, res) => {
     );
     if (!released) throw ApiError.conflict('Booking status changed. Refresh and try again.');
     await releaseProviderTimeSafely(provider._id, booking.date, booking._id);
-    return ok(res, released, 'Booking released — re-queued');
+    await partnerMoney.releaseCover(booking._id, provider._id);
+    return ok(res, forPartner(released, provider._id), 'Booking released — re-queued');
   }
   if (booking.status === 'pending' &&
       (!booking.provider || booking.provider.toString() === provider._id.toString())) {
@@ -1049,8 +1176,20 @@ exports.getAllBookings = asyncHandler(async (req, res) => {
 
 exports.updateBookingStatus = asyncHandler(async (req, res) => {
   const { status, cancelReason } = req.body;
+  const STATUSES = ['pending', 'confirmed', 'in-progress', 'reached', 'completed', 'cancelled'];
+  if (!STATUSES.includes(status)) throw ApiError.badRequest('Unknown booking status.');
+  const before = await Booking.findById(req.params.id).select('status paymentStatus');
+  if (!before) throw ApiError.notFound('Booking not found');
+  if (['completed', 'cancelled'].includes(before.status) && before.status !== status) {
+    throw ApiError.conflict(`This booking is already ${before.status} and can't be changed.`);
+  }
   const update = { status };
-  if (cancelReason) update.cancelReason = cancelReason;
+  if (cancelReason) update.cancelReason = String(cancelReason).slice(0, 300);
+  if (status === 'cancelled') {
+    update.cancelledBy = 'admin';
+    if (before.paymentStatus === 'paid') update.refundStatus = 'pending';
+  }
+  if (status === 'completed') update.completedAt = new Date();
   const booking = await Booking.findByIdAndUpdate(req.params.id, update, { new: true })
     .populate('service', 'name price')
     .populate('services.service', 'name price duration')
@@ -1060,6 +1199,8 @@ exports.updateBookingStatus = asyncHandler(async (req, res) => {
   if (['cancelled', 'completed'].includes(status) && booking.provider) {
     await releaseProviderTimeSafely(booking.provider._id || booking.provider, booking.date, booking._id);
   }
+  if (status === 'completed') await partnerMoney.settleCompletedBooking(booking._id);
+  if (status === 'cancelled') await partnerMoney.releaseCover(booking._id);
   return ok(res, booking, 'Booking status updated');
 });
 
@@ -1067,12 +1208,21 @@ exports.cancelBooking = asyncHandler(async (req, res) => {
   const booking = await Booking.findOne({ _id: req.params.id, user: req.user._id });
   if (!booking) throw ApiError.notFound('Booking not found');
   if (booking.status === 'completed') throw ApiError.badRequest('Cannot cancel a completed booking');
+  if (booking.status === 'cancelled') return ok(res, booking, 'Booking already cancelled');
+  // Once the professional is on the way or at the door, cancelling goes through support.
+  if (['in-progress', 'in_progress', 'reached'].includes(booking.status)) {
+    throw ApiError.badRequest('Your professional is already on the way. Please contact Macaw support to cancel.');
+  }
   booking.status       = 'cancelled';
-  booking.cancelReason = req.body.reason || 'Cancelled by user';
+  booking.cancelledBy  = 'customer';
+  booking.cancelReason = String(req.body.reason || 'Cancelled by user').slice(0, 300);
+  booking.awaitingPayment = false;
+  if (booking.paymentStatus === 'paid') booking.refundStatus = 'pending';
   await booking.save();
   if (booking.provider) {
     await releaseProviderTimeSafely(booking.provider._id || booking.provider, booking.date, booking._id);
   }
+  await partnerMoney.releaseCover(booking._id, booking.provider);
   Notif.bookingCancelled(booking.user, {
     bookingId: booking._id, serviceName: bookingServiceName(booking), reason: booking.cancelReason,
   }).catch(() => {});

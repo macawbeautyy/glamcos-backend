@@ -35,8 +35,9 @@ async function processBookingDispatch() {
       serviceMode: 'home',
       dispatchStage: { $in: [1, 2] },
       dispatchLastNotifiedAt: { $lte: cutoff },
+      awaitingPayment: { $ne: true },
     })
-      .select('+notifiedProviders +userLocation')
+      .select('+notifiedProviders +userLocation +money')
       .populate('user', 'firstName')
       .populate('service', 'name tags')
       .populate('services.service', 'name tags')
@@ -74,7 +75,10 @@ async function processBookingDispatch() {
         bookingType: booking.bookingType,
         userLat: coordinates[1] ?? null,
         userLng: coordinates[0] ?? null,
-      }, { startStage: booking.dispatchStage });
+      }, {
+        startStage: booking.dispatchStage,
+        cashSharePaise: booking.paymentStatus === 'paid' ? 0 : (booking.money?.platformSharePaise || 0),
+      });
     }
   } catch (err) {
     logger.error('[BookingDispatch] Expansion job failed: ' + err.message);
@@ -224,6 +228,13 @@ function startNotificationJobs() {
 
   cron.schedule('*/15 * * * * *', () => {
     processBookingDispatch();
+  });
+  // Cancel "Pay now" bookings that were never paid (checks Razorpay first).
+  cron.schedule('20 * * * * *', () => {
+    const { expireUnpaidOnlineBookings } = require('../services/bookingPayments');
+    const { getRazorpayClient } = require('../controllers/paymentController');
+    expireUnpaidOnlineBookings({ getClient: getRazorpayClient })
+      .catch((err) => logger.error('[Payments] Unpaid booking check failed: ' + err.message));
   });
 
   // Daily 10:00 AM IST (04:30 UTC)

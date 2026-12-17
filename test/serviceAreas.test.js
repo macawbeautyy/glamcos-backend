@@ -1,6 +1,22 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
+// Partner money is covered by test/partnerMoney.test.js against a real
+// database; here its database calls are replaced so these model mocks hold.
+const partnerMoney = require('../src/services/partnerMoney');
+Object.assign(partnerMoney, {
+  computeSplit: async () => ({ grossPaise: 0, platformSharePaise: 0, partnerEarningPaise: 0 }),
+  reserveCover: async () => true,
+  releaseCover: async () => 0,
+  settleCompletedBooking: async () => null,
+  moneyOf: async () => null,
+  settings: async () => ({ requireCompletionCode: false, partnerReleaseCutoffHours: 2, holdDays: 3 }),
+});
+Object.assign(require('../src/services/serviceCode'), {
+  codeFor: async () => '1234',
+  checkCode: async () => ({ ok: true }),
+});
+
 const ServiceArea = require('../src/models/ServiceArea');
 const ServiceAreaConfig = require('../src/models/ServiceAreaConfig');
 const Provider = require('../src/models/Provider');
@@ -354,7 +370,8 @@ test('home booking requires customer coverage and starts provider dispatch at th
       time: '10:00',
       amount: 100,
       serviceMode: 'home',
-      paymentMode: 'pay_online',
+      // Pay-after-service goes to partners at once; "Pay now" waits for payment.
+      paymentMode: 'pay_at_salon',
       userLat: 2,
       userLng: 2,
     },
@@ -362,7 +379,8 @@ test('home booking requires customer coverage and starts provider dispatch at th
 
   assert.equal(result.statusCode, 201);
   assert.deepEqual(created.userLocation, { type: 'Point', coordinates: [2, 2] });
-  assert.equal(created.paymentMode, 'pay_online');
+  assert.equal(created.paymentMode, 'pay_at_salon');
+  assert.equal(created.awaitingPayment, false);
   assert.equal(providerFilter.serviceAreas, undefined);
   assert.equal(providerFilter.location.$near.$maxDistance, 1000);
   assert.deepEqual(providerFilter.location.$near.$geometry.coordinates, [2, 2]);

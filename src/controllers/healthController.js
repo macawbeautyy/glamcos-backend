@@ -23,6 +23,7 @@ const healthCheck = (_req, res) => {
       uptime: `${Math.floor(process.uptime())}s`,
       environment: process.env.NODE_ENV,
       database: dbStates[dbState] || 'unknown',
+      firebase: require('../config/firebase').apps.length > 0 ? 'configured' : 'not configured',
       memory: {
         used: `${Math.round(process.memoryUsage().heapUsed / 1024 / 1024)}MB`,
         total: `${Math.round(process.memoryUsage().heapTotal / 1024 / 1024)}MB`,

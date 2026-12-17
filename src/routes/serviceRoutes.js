@@ -88,6 +88,14 @@ router.post(
   createServiceAsAdmin
 );
 
+// ---- Admin: show, hide or copy a service — must be before /:id ----
+{
+  const c = require('../controllers/serviceAdminController');
+  router.post('/admin/:id/publish', protect, authorize('admin', 'superadmin'), c.publishServiceAsAdmin);
+  router.post('/admin/:id/unpublish', protect, authorize('admin', 'superadmin'), c.unpublishServiceAsAdmin);
+  router.post('/admin/:id/duplicate', protect, authorize('admin', 'superadmin'), c.duplicateServiceAsAdmin);
+}
+
 // ---- Admin direct service update — must be before /:id ----
 router.put(
   '/admin/:id',

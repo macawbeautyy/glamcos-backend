@@ -20,6 +20,7 @@ const config = {
     cookieExpire: parseInt(process.env.JWT_COOKIE_EXPIRE, 10) || 30,
     refreshSecret: process.env.JWT_REFRESH_SECRET,
     refreshExpire: process.env.JWT_REFRESH_EXPIRE || '90d',
+    adminExpire: process.env.ADMIN_JWT_EXPIRE || '12h',
   },
 
   // CORS - whitelist all platform apps
@@ -32,6 +33,7 @@ const config = {
       'https://glamcos-admin.vercel.app',
       'https://glamcos-admin-gamma.vercel.app',
       'https://www.macawbeautyy.com',
+      'https://admin.macawbeautyy.com', // Admin Panel custom domain (once DNS is added)
       // Partner app deployed to Vercel
       'https://provider-app-mobile.vercel.app',
       'https://provider-app-mobile-e1r24bxr9-macawbeautyy-1562s-projects.vercel.app',
