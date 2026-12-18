@@ -360,13 +360,14 @@ const sendProfilePhoneOtp = asyncHandler(async (req, res) => {
   const existingUser = await User.findOne({ phone, _id: { $ne: user._id } });
   if (existingUser) throw ApiError.conflict('This phone number is already linked to another account.');
 
-  if (req.body.whatsappConsent !== true) {
-    throw ApiError.badRequest('Please agree to receive a WhatsApp verification code.');
-  }
-  await createPhoneOtpChallenge(phone, 'profile', user.id);
+  // No code any more: the profile form takes the number as typed. Older app
+  // builds still call this from "Send code on WhatsApp"; answering
+  // alreadyVerified lets them continue to the profile save without a code.
+  user.phone = phone;
+  await user.save({ validateBeforeSave: false });
   return ApiResponse.success(res, {
-    data: { sent: true },
-    message: 'A verification code has been sent to your WhatsApp.',
+    data: { alreadyVerified: true, saved: true },
+    message: 'Mobile number saved.',
   });
 });
 
@@ -400,8 +401,18 @@ const completeProfile = asyncHandler(async (req, res) => {
   if (!['female', 'male', 'prefer_not_to_say'].includes(gender)) {
     throw ApiError.badRequest('Choose a gender option to continue.');
   }
-  if (!user.phone || !user.isPhoneVerified) {
-    throw ApiError.badRequest('Verify your phone number to complete your profile.');
+  // A mobile number is required, but no code: accounts without one (Google
+  // sign-in) type it in. A number already on the account is kept as it is.
+  if (!user.phone) {
+    const digits = String(req.body.phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
+    if (!/^[6-9]\d{9}$/.test(digits)) {
+      throw ApiError.badRequest('Enter a valid 10-digit mobile number.');
+    }
+    const phone = `+91${digits}`;
+    const phoneOwner = await User.findOne({ phone, _id: { $ne: user._id } }).select('_id').lean();
+    if (phoneOwner) throw ApiError.conflict('This mobile number is already linked to another account.');
+    user.phone = phone;
+    user.isPhoneVerified = false;
   }
 
   const email = String(req.body.email || '').trim().toLowerCase();

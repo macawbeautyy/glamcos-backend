@@ -708,6 +708,42 @@ exports.getUserBookings = asyncHandler(async (req, res) => {
   return ok(res, out, 'Bookings fetched');
 });
 
+// Live tracking for the customer's booking screen: the professional's last
+// shared position while they are on the way (confirmed) or at the door.
+// Only the booking's own customer can read it, and only while it is active.
+const TRACKABLE = ['confirmed', 'reached', 'in-progress'];
+const LOCATION_FRESH_MS = 30 * 60 * 1000;
+exports.getBookingTracking = asyncHandler(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) throw ApiError.badRequest('Invalid booking id');
+  const booking = await Booking.findOne({ _id: req.params.id, user: req.user._id })
+    .select('+userLocation +completionCode status provider date time updatedAt')
+    .lean();
+  if (!booking) throw ApiError.notFound('Booking not found');
+  let provider = null;
+  let providerLocation = null;
+  if (booking.provider) {
+    const p = await Provider.findById(booking.provider)
+      .select('displayName avatar rating location locationUpdatedAt').lean();
+    if (p) {
+      provider = { name: p.displayName || '', avatar: p.avatar || '', rating: p.rating || 0 };
+      const [lng, lat] = p.location?.coordinates || [];
+      const fresh = p.locationUpdatedAt && Date.now() - new Date(p.locationUpdatedAt).getTime() < LOCATION_FRESH_MS;
+      if (booking.status === 'confirmed' && fresh && (lat || lng)) {
+        providerLocation = { lat, lng, updatedAt: p.locationUpdatedAt };
+      }
+    }
+  }
+  const [uLng, uLat] = booking.userLocation?.coordinates || [];
+  return ok(res, {
+    status: booking.status,
+    provider,
+    providerLocation,
+    customerLocation: (uLat || uLng) ? { lat: uLat, lng: uLng } : null,
+    completionCode: TRACKABLE.includes(booking.status) ? booking.completionCode || null : null,
+    updatedAt: booking.updatedAt,
+  }, 'Booking tracking');
+});
+
 exports.getProviderBookings = asyncHandler(async (req, res) => {
   const { status } = req.query;
   const provider = await Provider.findOne({ user: req.user._id });

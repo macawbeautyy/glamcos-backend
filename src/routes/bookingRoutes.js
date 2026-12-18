@@ -24,6 +24,7 @@ router.get('/',                           protect, getUserBookings);
 router.get('/rebooking-suggestions',      protect, getRebookingSuggestions);
 router.get('/service-code',               protect, require('../controllers/bookingController').getMyServiceCode);
 router.post('/service-code/change',       protect, require('../controllers/bookingController').changeMyServiceCode);
+router.get('/:id/track',                  protect, require('../controllers/bookingController').getBookingTracking);
 router.put('/:id/cancel',                 protect, cancelBooking);
 router.post('/:id/review',                protect, submitReview);
 
