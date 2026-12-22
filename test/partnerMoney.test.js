@@ -137,12 +137,20 @@ test('partner money and booking safeguards', { skip: !MONGO && 'set PARTNER_TEST
   assert.equal(mine.money, undefined);
   const code = mine.completionCode;
 
-  // ── Completion needs the code when the setting is on.
+  // ── Starting the service needs the code when the setting is on; finishing does not.
   await PlatformSetting.updateOne({ key: 'global' }, { $set: { 'partnerMoney.requireCompletionCode': true } }, { upsert: true });
-  await call('PUT', `/bookings/${cash1._id}/provider-status`, partnerT, { status: 'in-progress' });
-  r = await call('PUT', `/bookings/${cash1._id}/provider-status`, partnerT, { status: 'completed', completionCode: '0000' === code ? '1111' : '0000' });
+  r = await call('PUT', `/bookings/${cash1._id}/provider-status`, partnerT, { status: 'in-progress', startCode: '' });
+  assert.equal(r.status, 400, 'no code, no start');
+  r = await call('PUT', `/bookings/${cash1._id}/provider-status`, partnerT, { status: 'in-progress', startCode: '0000' === code ? '1111' : '0000' });
   assert.equal(r.status, 400);
-  r = await call('PUT', `/bookings/${cash1._id}/provider-status`, partnerT, { status: 'completed', completionCode: code });
+  r = await call('PUT', `/bookings/${cash1._id}/provider-status`, partnerT, { status: 'in-progress', startCode: code });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const startedJob = await Booking.findById(cash1._id).lean();
+  assert.ok(startedJob.serviceStartedAt, 'start time recorded for the countdown');
+  assert.ok(startedJob.serviceMinutes > 0, 'service length recorded for the countdown');
+  r = await call('GET', '/bookings', custT);
+  assert.equal(r.body.data.find((b) => b._id === String(cash1._id)).completionCode, undefined, 'code hidden once started');
+  r = await call('PUT', `/bookings/${cash1._id}/provider-status`, partnerT, { status: 'completed' });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   p = await Provider.findById(provider._id).lean();
   assert.equal(p.money.balancePaise, -20000, 'cash job: Macaw share becomes dues');
@@ -163,8 +171,14 @@ test('partner money and booking safeguards', { skip: !MONGO && 'set PARTNER_TEST
   assert.equal(r.status, 200);
   p = await Provider.findById(provider._id).lean();
   assert.equal(p.money.reservedPaise, 0, 'paid job needs no cover');
-  await call('PUT', `/bookings/${online._id}/provider-status`, partnerT, { status: 'in-progress' });
   const onlineCode = (await Booking.findById(online._id).select('+completionCode').lean()).completionCode;
+  await call('PUT', `/bookings/${online._id}/provider-status`, partnerT, { status: 'in-progress' });
+  // An older Partner App asks for the code at the end, not at the start.
+  assert.equal((await Booking.findById(online._id).lean()).serviceStartedAt, undefined);
+  r = await call('GET', '/bookings', custT);
+  assert.equal(r.body.data.find((b) => b._id === String(online._id)).completionCode, onlineCode, 'code still shown');
+  r = await call('PUT', `/bookings/${online._id}/provider-status`, partnerT, { status: 'completed' });
+  assert.equal(r.status, 400, 'older app cannot finish without the code');
   r = await call('PUT', `/bookings/${online._id}/provider-status`, partnerT, { status: 'completed', completionCode: onlineCode });
   assert.equal(r.status, 200);
   p = await Provider.findById(provider._id).lean();
@@ -296,23 +310,60 @@ test('partner money and booking safeguards', { skip: !MONGO && 'set PARTNER_TEST
   assert.equal(r.status, 200, JSON.stringify(r.body));
   r = await call('GET', '/bookings', custT);
   assert.equal(r.body.data.find((b) => b._id === String(job._id)).completionCode, fixed);
-  await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'in-progress' });
   const wrong = fixed === '1234' ? '4321' : '1234';
   for (let k = 0; k < 4; k++) {
-    r = await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'completed', completionCode: wrong });
+    r = await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'in-progress', startCode: wrong });
     assert.equal(r.status, 400);
   }
   assert.match(r.body.message, /1 try left/);
-  r = await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'completed', completionCode: wrong });
+  r = await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'in-progress', startCode: wrong });
   assert.equal(r.status, 429);
-  r = await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'completed', completionCode: fixed });
+  r = await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'in-progress', startCode: fixed });
   assert.equal(r.status, 429, 'locked even with the right code');
   // Customer changes the code: the lock clears and only the new code works.
   r = await call('POST', '/bookings/service-code/change', custT);
   const changed = r.body.data.code;
   assert.notEqual(changed, fixed);
-  r = await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'completed', completionCode: fixed });
+  r = await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'in-progress', startCode: fixed });
   assert.equal(r.status, 400);
-  r = await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'completed', completionCode: changed });
+  r = await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'in-progress', startCode: changed });
   assert.equal(r.status, 200, JSON.stringify(r.body));
+  r = await call('PUT', `/bookings/${job._id}/provider-status`, partnerT, { status: 'completed' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+
+  // ── Instant and scheduled home visits.
+  const spot = { type: 'Point', coordinates: [76.3, 32.125] };
+  await Provider.updateOne({ _id: provider._id }, { $set: { location: spot, locationUpdatedAt: new Date() } });
+  const home = (extra) => makeBooking({ serviceMode: 'home', userLocation: spot, homeAddress: 'Kangra', paymentMode: 'pay_online', paymentStatus: 'paid', ...extra });
+  const go = (b, status, extra = {}) => call('PUT', `/bookings/${b._id}/provider-status`, partnerT, { status, providerLat: 32.125, providerLng: 76.3, ...extra });
+  const tracked = async (b) => (await call('GET', `/bookings/${b._id}/track`, custT)).body.data;
+  const later = await home({ bookingType: 'scheduled' });
+  r = await call('PUT', `/bookings/${later._id}/accept`, partnerT);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal((await tracked(later)).providerLocation, null, 'scheduled: location stays private until they set off');
+
+  const now = await home({ bookingType: 'instant' });
+  r = await call('PUT', `/bookings/${now._id}/accept`, partnerT);
+  assert.equal(r.status, 200, 'a scheduled booking does not block an instant one: ' + JSON.stringify(r.body));
+  assert.ok((await tracked(now)).providerLocation, 'instant: on the way as soon as it is accepted');
+  assert.deepEqual((await tracked(now)).customerLocation, { lat: 32.125, lng: 76.3 }, 'the map needs the door too');
+  // The road is for the two people on the booking, and only during the trip.
+  const roadOf = (b, who) => call('GET', `/bookings/${b._id}/route`, who);
+  assert.equal((await roadOf(now, custT)).status, 200);
+  assert.equal((await roadOf(now, partnerT)).status, 200);
+  assert.equal((await roadOf(now, ownerT)).status, 404, 'nobody else');
+  assert.equal((await roadOf(later, custT)).body.data ?? null, null, 'not before setting off');
+  assert.equal((await go(later, 'in-progress')).status, 409, "can't set off for another booking meanwhile");
+  const another = await home({ bookingType: 'instant' });
+  r = await call('PUT', `/bookings/${another._id}/accept`, partnerT);
+  assert.equal(r.status, 409, 'one live booking at a time');
+
+  r = await go(now, 'reached', { startCode: changed });
+  assert.equal(r.status, 200, 'instant goes from accepted to started with the code: ' + JSON.stringify(r.body));
+  assert.equal((await go(now, 'completed')).status, 200);
+
+  assert.equal((await go(later, 'in-progress')).status, 200);
+  assert.ok((await tracked(later)).providerLocation, 'scheduled: shared once they set off');
+  assert.equal((await go(later, 'reached', { startCode: changed })).status, 200);
+  assert.equal((await tracked(later)).providerLocation, null, 'not shared after the start');
 });

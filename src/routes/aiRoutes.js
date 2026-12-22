@@ -50,7 +50,7 @@ Rules:
 // ── Gemini API helper ──────────────────────────────────────────────────────────
 async function callGemini(contents) {
   if (!process.env.GEMINI_API_KEY) {
-    throw new Error('AI service not configured. Contact support.');
+    throw new Error('AI chat is not configured. Contact support.');
   }
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${process.env.GEMINI_API_KEY}`;

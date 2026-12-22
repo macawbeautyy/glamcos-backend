@@ -442,7 +442,7 @@ test('zero-total bookings are rejected for services not marked as the free test 
       amount: 0,
       serviceMode: 'salon',
     },
-  }), (error) => error.statusCode === 400 && /free test service/.test(error.message));
+  }), (error) => error.statusCode === 400 && /free test treatment/.test(error.message));
 
   assert.equal(bookingCreated, false);
 });

@@ -15,6 +15,8 @@ const {
   getPendingProducts,
   getAllProductsAdmin,
   getStoreStatsAdmin,
+  adminImportProducts,
+  adminBulkStatus,
 } = require('../controllers/productController');
 
 const { protect, authorize, optionalAuth } = require('../middleware/auth');
@@ -25,7 +27,7 @@ const { readLimiter } = require('../middleware/rateLimiter');
 
 const createProductValidation = validate([
   { field: 'name', type: 'string', required: true, min: 3, max: 150, label: 'Product name' },
-  { field: 'description', type: 'string', required: true, min: 10, max: 3000 },
+  { field: 'description', type: 'string', required: true, min: 10, max: 10000 },
   { field: 'category', type: 'mongoId', required: true },
   { field: 'price', type: 'number', required: true, min: 0 },
   { field: 'stock', type: 'number', required: true, min: 0 },
@@ -33,7 +35,7 @@ const createProductValidation = validate([
 
 const updateProductValidation = validate([
   { field: 'name', type: 'string', required: false, min: 3, max: 150, label: 'Product name' },
-  { field: 'description', type: 'string', required: false, min: 10, max: 3000 },
+  { field: 'description', type: 'string', required: false, min: 10, max: 10000 },
   { field: 'category', type: 'mongoId', required: false },
   { field: 'price', type: 'number', required: false, min: 0 },
   { field: 'stock', type: 'number', required: false, min: 0 },
@@ -118,6 +120,8 @@ router.delete(
 );
 
 // ---- Admin Actions ----
+router.post('/admin-import', protect, authorize('admin', 'superadmin'), adminImportProducts);
+router.patch('/admin/bulk-status', protect, authorize('admin', 'superadmin'), adminBulkStatus);
 router.post(
   '/admin-create',
   protect,

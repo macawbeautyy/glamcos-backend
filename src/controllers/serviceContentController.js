@@ -70,7 +70,7 @@ async function writeAudit(req, action, serviceId) {
 
 exports.getServiceContentAdmin = asyncHandler(async (req, res) => {
   const service = await Service.findById(req.params.id).select('_id quickDetailEnabled');
-  if (!service) throw ApiError.notFound('Service not found');
+  if (!service) throw ApiError.notFound('Treatment not found');
 
   const content = await ServiceContent.findOne({ service: service._id }).lean();
   return ApiResponse.success(res, {
@@ -81,13 +81,13 @@ exports.getServiceContentAdmin = asyncHandler(async (req, res) => {
       draftQuickDetailEnabled: service.quickDetailEnabled,
       publishedQuickDetailEnabled: service.quickDetailEnabled,
     },
-    message: 'Service detail content fetched',
+    message: 'Treatment detail content fetched',
   });
 });
 
 exports.saveServiceContentDraft = asyncHandler(async (req, res) => {
   const service = await Service.findById(req.params.id).select('_id');
-  if (!service) throw ApiError.notFound('Service not found');
+  if (!service) throw ApiError.notFound('Treatment not found');
   const draftSections = normalizeSections(req.body.sections);
   const draftQuickDetailEnabled = req.body.quickDetailEnabled !== false;
 
@@ -111,13 +111,13 @@ exports.saveServiceContentDraft = asyncHandler(async (req, res) => {
 
   return ApiResponse.success(res, {
     data: content,
-    message: 'Service detail draft saved',
+    message: 'Treatment detail draft saved',
   });
 });
 
 exports.publishServiceContent = asyncHandler(async (req, res) => {
   const content = await ServiceContent.findOne({ service: req.params.id });
-  if (!content) throw ApiError.badRequest('Save a service detail draft before publishing');
+  if (!content) throw ApiError.badRequest('Save a treatment detail draft before publishing');
 
   content.publishedSections = content.draftSections;
   content.publishedQuickDetailEnabled = content.draftQuickDetailEnabled;
@@ -132,6 +132,6 @@ exports.publishServiceContent = asyncHandler(async (req, res) => {
 
   return ApiResponse.success(res, {
     data: content,
-    message: 'Service detail content published',
+    message: 'Treatment detail content published',
   });
 });

@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Category = require('../models/Category');
 const ApiError = require('../utils/ApiError');
 const ApiResponse = require('../utils/ApiResponse');
@@ -10,7 +11,7 @@ const { parsePagination, parseSort } = require('../utils/helpers');
  * @access  Public
  */
 const getCategories = asyncHandler(async (req, res) => {
-  const { page, limit, skip } = parsePagination(req.query);
+  const { page, limit, skip } = parsePagination(req.query, 200);
   const sort = parseSort(req.query.sort, 'sortOrder');
 
   // Build filter
@@ -201,8 +202,12 @@ const deleteCategory = asyncHandler(async (req, res) => {
     );
   }
 
-  // Check for services/products using this category
-  if (category.serviceCount > 0 || category.productCount > 0) {
+  // Count what really uses this category (the stored counters can be stale).
+  const [services, products] = await Promise.all([
+    mongoose.model('Service').countDocuments({ category: category._id }),
+    mongoose.model('Product').countDocuments({ $or: [{ category: category._id }, { moreCategories: category._id }] }),
+  ]);
+  if (services > 0 || products > 0) {
     // Soft delete — deactivate instead of removing
     category.isActive = false;
     await category.save();
@@ -229,7 +234,7 @@ const CategorySuggestion = require('../models/CategorySuggestion');
 // POST /api/v1/categories/suggest  — any logged-in user
 exports.suggestCategory = asyncHandler(async (req, res) => {
   const { name, type, parentName, reason } = req.body;
-  if (!name || !name.trim()) throw new ApiError(400, 'Category name is required');
+  if (!name || !name.trim()) throw new ApiError('Category name is required', 400);
 
   const suggestion = await CategorySuggestion.create({
     name: name.trim(),
@@ -255,10 +260,10 @@ exports.adminGetSuggestions = asyncHandler(async (req, res) => {
 // PATCH /api/v1/categories/suggestions/:id  — admin approve/reject
 exports.adminReviewSuggestion = asyncHandler(async (req, res) => {
   const { status, adminNote } = req.body;
-  if (!['approved', 'rejected'].includes(status)) throw new ApiError(400, 'status must be approved or rejected');
+  if (!['approved', 'rejected'].includes(status)) throw new ApiError('status must be approved or rejected', 400);
 
   const suggestion = await CategorySuggestion.findById(req.params.id);
-  if (!suggestion) throw new ApiError(404, 'Suggestion not found');
+  if (!suggestion) throw new ApiError('Suggestion not found', 404);
 
   suggestion.status    = status;
   suggestion.adminNote = adminNote || '';

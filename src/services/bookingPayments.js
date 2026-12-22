@@ -15,18 +15,19 @@ const Provider = require('../models/Provider');
 const { dispatchBooking } = require('./bookingDispatch');
 const { releaseProviderTime } = require('./bookingReservations');
 const partnerMoney = require('./partnerMoney');
+const bookingCancel = require('./bookingCancel');
 const { Notif } = require('./notifications');
 const logger = require('../utils/logger');
 
 function serviceName(booking) {
-  if (booking.services?.length) return booking.services.map((i) => i.service?.name).filter(Boolean).join(', ') || 'a service';
-  return booking.service?.name || 'a service';
+  if (booking.services?.length) return booking.services.map((i) => i.service?.name).filter(Boolean).join(', ') || 'a treatment';
+  return booking.service?.name || 'a treatment';
 }
 
-/** Send a newly paid booking to partners, as createBooking does for pay-later ones. */
+/** Send a booking to partners: newly paid, or dropped by the professional who had it. */
 async function sendToPartners(bookingId) {
   const booking = await Booking.findById(bookingId)
-    .select('+userLocation +notifiedProviders')
+    .select('+userLocation +notifiedProviders +declinedBy +money')
     .populate('user', 'firstName')
     .populate('service', 'name tags')
     .populate('services.service', 'name tags')
@@ -49,7 +50,9 @@ async function sendToPartners(bookingId) {
     return;
   }
   if (booking.serviceMode === 'home' && coordinates.length === 2) {
-    await dispatchBooking(booking, payload, {});
+    await dispatchBooking(booking, payload, {
+      cashSharePaise: booking.paymentStatus === 'paid' ? 0 : partnerMoney.coverShare(booking),
+    });
     return;
   }
   const providers = await Provider.find({ isOnline: true, isAvailable: true, status: 'active' }).select('user').lean();
@@ -120,6 +123,7 @@ async function expireUnpaidOnlineBookings({ getClient } = {}) {
     );
     if (!res.modifiedCount) continue;
     cancelled += 1;
+    await bookingCancel.restoreDues(booking._id);
     if (booking.provider) await releaseProviderTime(booking.provider, booking.date, booking._id).catch(() => {});
     Notif.bookingCancelled(booking.user, { bookingId: booking._id, serviceName: 'your booking', reason: 'Payment was not completed' }).catch(() => {});
   }

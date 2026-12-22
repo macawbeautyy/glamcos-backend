@@ -23,7 +23,7 @@ const MAX_PAYMENT_PAISE = 5000000; // ₹50,000 per payment from the Partner App
 
 const PARTNER_LABEL = {
   earning: 'Earning from a booking',
-  cash_dues: 'Dues on a pay-after-service booking',
+  cash_dues: 'Dues on a pay-after-visit booking',
   payout: 'Paid to your bank',
   payout_cancel: 'Payout cancelled',
   dues_payment: 'You paid Macaw',
@@ -347,7 +347,7 @@ const listRefunds = asyncHandler(async (req, res) => {
   return ApiResponse.success(res, {
     data: bookings.map((b) => ({
       id: String(b._id), customer: [b.user?.firstName, b.user?.lastName].filter(Boolean).join(' '),
-      service: b.service?.name || '', amount: b.amount, date: b.date, cancelReason: b.cancelReason || '',
+      service: b.service?.name || '', amount: b.refundAmountPaise != null ? b.refundAmountPaise / 100 : b.amount, date: b.date, cancelReason: b.cancelReason || '',
       razorpayPaymentId: b.razorpayPaymentId || '', status: b.refundStatus, updatedAt: b.updatedAt,
     })),
   });
@@ -383,6 +383,8 @@ const updateMoneySettings = asyncHandler(async (req, res) => {
   if (b.bankChangeCooldownHours !== undefined) set['partnerMoney.bankChangeCooldownHours'] = Math.round(num(b.bankChangeCooldownHours, 0, 720));
   if (b.unpaidOnlineCancelMinutes !== undefined) set['partnerMoney.unpaidOnlineCancelMinutes'] = Math.round(num(b.unpaidOnlineCancelMinutes, 5, 1440));
   if (b.partnerReleaseCutoffHours !== undefined) set['partnerMoney.partnerReleaseCutoffHours'] = Math.round(num(b.partnerReleaseCutoffHours, 0, 48));
+  if (b.cancellationFee !== undefined) set['partnerMoney.cancellationFeePaise'] = Math.round(num(b.cancellationFee, 0, 1000) * 100);
+  if (b.freeCancelMinutes !== undefined) set['partnerMoney.freeCancelMinutes'] = Math.round(num(b.freeCancelMinutes, 0, 60));
   if (b.requireCompletionCode !== undefined) set['partnerMoney.requireCompletionCode'] = Boolean(b.requireCompletionCode);
   if (!Object.keys(set).length) throw ApiError.badRequest('Nothing to change.');
   await PlatformSetting.updateOne({ key: 'global' }, { $set: { ...set, updatedBy: req.user._id } }, { upsert: true });

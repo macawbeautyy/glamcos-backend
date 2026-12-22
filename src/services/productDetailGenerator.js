@@ -114,4 +114,20 @@ function generateMissingDetails(product) {
   return { bucket: bucket.key, updates: upd };
 }
 
-module.exports = { generateMissingDetails, pickBucket };
+/**
+ * Finds the standard texts above on products, so they can be removed again:
+ * they are not the real ingredients or claims of any product. Text a person
+ * typed or changed never matches.
+ */
+const TEXT_FIELDS = { ingredients: 'ingredients', activeIngredients: 'activeIngredients', benefits: 'benefits', howToUse: 'howToUse', safetyInstructions: 'safety' };
+const SHORT_LINE = /— premium quality, handpicked for you by GlamCos\.$/;
+
+function generatedTextFilters() {
+  const all = [...BUCKETS, GENERIC];
+  return [
+    ...Object.entries(TEXT_FIELDS).map(([field, key]) => ({ field, match: { $in: all.map((b) => b[key]).filter(Boolean) }, empty: null })),
+    { field: 'shortDescription', match: SHORT_LINE, empty: '' },
+  ];
+}
+
+module.exports = { generateMissingDetails, pickBucket, generatedTextFilters };

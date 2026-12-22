@@ -8,7 +8,10 @@ const Provider     = require('../models/Provider');
 const Service      = require('../models/Service');
 const { reserveProviderTime, releaseProviderTime } = require('../services/bookingReservations');
 const { dispatchBooking } = require('../services/bookingDispatch');
-const { Notif }    = require('../services/notifications');
+const { Notif, CH } = require('../services/notifications');
+const bookingCancel = require('../services/bookingCancel');
+const { sendToPartners } = require('../services/bookingPayments');
+const User         = require('../models/User');
 const loyalty      = require('../services/loyalty');
 const logger       = require('../utils/logger');
 const { distanceMetres, isMissingGeoIndexError } = require('../utils/geo');
@@ -45,7 +48,7 @@ function requestedServiceItems(input) {
       ? input.split(',').map((serviceId) => ({ serviceId, quantity: 1 }))
       : [];
   if (!rawItems.length || rawItems.length > 20) {
-    throw ApiError.badRequest('Select between 1 and 20 services.');
+    throw ApiError.badRequest('Select between 1 and 20 treatments.');
   }
 
   const quantities = new Map();
@@ -55,13 +58,13 @@ function requestedServiceItems(input) {
     ).trim().toLowerCase();
     const quantity = Number(typeof raw === 'string' ? 1 : raw?.quantity ?? 1);
     if (!/^[a-f\d]{24}$/i.test(serviceId)) {
-      throw ApiError.badRequest('Every selected service must have a valid service ID.');
+      throw ApiError.badRequest('Every selected treatment must have a valid treatment ID.');
     }
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10) {
-      throw ApiError.badRequest('Each service quantity must be between 1 and 10.');
+      throw ApiError.badRequest('Each treatment quantity must be between 1 and 10.');
     }
     const next = (quantities.get(serviceId) || 0) + quantity;
-    if (next > 10) throw ApiError.badRequest('A service can have at most 10 sessions per booking.');
+    if (next > 10) throw ApiError.badRequest('A treatment can have at most 10 sessions per booking.');
     quantities.set(serviceId, next);
   }
   return [...quantities].map(([serviceId, quantity]) => ({ serviceId, quantity }));
@@ -77,7 +80,7 @@ async function getSelectedServices(items) {
   }).lean();
   const byId = new Map(services.map((service) => [String(service._id), service]));
   if (byId.size !== items.length) {
-    throw ApiError.badRequest('One or more selected services are no longer available.');
+    throw ApiError.badRequest('One or more selected treatments are no longer available.');
   }
 
   const result = items.map((item) => {
@@ -85,7 +88,7 @@ async function getSelectedServices(items) {
     const price = Number(service.price);
     const duration = Number(service.duration);
     if (!Number.isFinite(price) || price < 0 || !Number.isInteger(duration) || duration < 5) {
-      throw ApiError.badRequest(`Pricing or duration is not configured for ${service.name || 'a selected service'}.`);
+      throw ApiError.badRequest(`Pricing or duration is not configured for ${service.name || 'a selected treatment'}.`);
     }
     return { ...item, service, unitPrice: price, duration };
   });
@@ -93,10 +96,10 @@ async function getSelectedServices(items) {
   const totalAmount = result.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
   if (!Number.isSafeInteger(totalDuration) || totalDuration > 24 * 60 ||
       !Number.isFinite(totalAmount) || totalAmount < 0) {
-    throw ApiError.badRequest('The selected services exceed supported booking limits.');
+    throw ApiError.badRequest('The selected treatments exceed supported booking limits.');
   }
   if (totalAmount === 0 && !result.every((item) => item.service.tags?.includes('free-test-booking'))) {
-    throw ApiError.badRequest('Zero-total bookings are only available for the active free test service.');
+    throw ApiError.badRequest('Zero-total bookings are only available for the active free test treatment.');
   }
   return { items: result, totalDuration, totalAmount };
 }
@@ -108,7 +111,7 @@ function validateCity(services, cityValue) {
     if (cities.length && (!city || !cities.includes(city.toLowerCase()))) {
       throw ApiError.badRequest(city
         ? `${service.name} is not available in the selected city.`
-        : 'Select a city to check service availability.');
+        : 'Select a city to check availability.');
     }
   }
   return city;
@@ -121,7 +124,7 @@ function bookingServiceName(booking) {
       .filter(Boolean);
     if (names.length) return names.join(', ');
   }
-  return booking?.service?.name || 'your service';
+  return booking?.service?.name || 'your treatment';
 }
 
 async function getPersistedBookingDuration(booking) {
@@ -137,7 +140,7 @@ async function getPersistedBookingDuration(booking) {
 function assertBookableInterval(date, time, duration) {
   const startMinute = parseTime(time);
   if (!parseDate(date) || startMinute === null || !Number.isInteger(duration) || duration < 5) {
-    throw ApiError.conflict('The booking time or service duration is not configured well enough to verify availability.');
+    throw ApiError.conflict('The booking time or treatment duration is not configured well enough to verify availability.');
   }
   return { startMinute, endMinute: startMinute + duration };
 }
@@ -200,7 +203,7 @@ async function getAvailabilityContext(input) {
 
   for (const { service } of selection.items) {
     if (serviceMode === 'home' && !['on_site', 'flexible'].includes(service.serviceArea)) {
-      throw ApiError.badRequest(`${service.name} is not available as a home service.`);
+      throw ApiError.badRequest(`${service.name} is not available for home visits.`);
     }
     if (serviceMode === 'salon' && !['at_provider', 'flexible'].includes(service.serviceArea)) {
       throw ApiError.badRequest(`${service.name} is not available at a provider location.`);
@@ -215,7 +218,7 @@ async function getAvailabilityContext(input) {
     try {
       coordinates = parseCoordinates(input.latitude ?? input.userLat, input.longitude ?? input.userLng);
     } catch (_) {
-      throw ApiError.badRequest('Provide valid latitude and longitude to check home-service availability.');
+      throw ApiError.badRequest('Provide valid latitude and longitude to check home visit availability.');
     }
   }
   if (coverageEnabled && coordinates) {
@@ -247,7 +250,7 @@ async function getAvailabilityContext(input) {
     providerFilter.isAvailable = true;
   }
   if (coverageEnabled) {
-    if (!coordinates) throw ApiError.badRequest('Pin your exact location to check home-service availability.');
+    if (!coordinates) throw ApiError.badRequest('Pin your exact location to check home visit availability.');
     if (!coverageAreas.length) {
       return { ...selection, date, bookingType, serviceMode, city, coverageEnabled, coordinates, coverageAreas, providers: [] };
     }
@@ -343,7 +346,35 @@ function uniqueSlotsByTime(context, date) {
 const partnerMoney = require('../services/partnerMoney');
 
 const ACTIVE_FOR_CUSTOMER_CODE = ['confirmed', 'in-progress', 'reached'];
+// The booking code is given at the START of the service. A home visit starts
+// when the professional arrives ("reached"); a salon visit at "in-progress".
+// What keeps a partner busy right now: an instant booking from the moment it is
+// accepted, a scheduled one only once they set off. A scheduled booking for
+// later never blocks new ones; its own time slot is reserved separately.
+const busyNowFilter = (providerId) => ({
+  provider: providerId,
+  $or: [
+    { status: { $in: ['in-progress', 'reached'] } },
+    { status: 'confirmed', bookingType: 'instant' },
+  ],
+});
+// Accepting an instant home visit means setting off at once.
+const isTravelling = (booking) => booking.serviceMode === 'home' && !booking.serviceStartedAt
+  && (booking.status === 'in-progress' || (booking.status === 'confirmed' && booking.bookingType === 'instant'));
+// Town and state only, before a partner accepts: no house, street or PIN code.
+const areaOf = (address) => String(address).split(',').map((p) => p.trim())
+  .filter((p) => p && !/^\d{6}$/.test(p) && !/^india$/i.test(p)).slice(-2).join(', ');
+const serviceStartStatus = (booking) => (booking.serviceMode === 'home' ? 'reached' : 'in-progress');
+const serviceHasStarted = (booking) => !!booking.serviceStartedAt;
+// The customer sees the code only until the service starts.
+const customerCodeVisible = (booking) => ACTIVE_FOR_CUSTOMER_CODE.includes(booking.status) && !serviceHasStarted(booking);
+const totalServiceMinutes = (booking) => {
+  const list = Array.isArray(booking.services) ? booking.services : [];
+  const sum = list.reduce((total, line) => total + Number(line.duration || line.service?.duration || 0) * Number(line.quantity || 1), 0);
+  return sum || Number(booking.service?.duration || 0) || 0;
+};
 const serviceCode = require('../services/serviceCode');
+const { tripRoute } = require('../services/tripRoute');
 const rupees = (paise) => Math.round(Number(paise || 0)) / 100;
 
 /**
@@ -369,7 +400,7 @@ function forPartner(booking, providerId) {
     if (!mine) {
       delete b.user.phone;
       delete b.user.lastName;
-      if (b.homeAddress) b.homeAddress = String(b.homeAddress).split(',').slice(-2).join(',').trim();
+      if (b.homeAddress) b.homeAddress = areaOf(b.homeAddress);
       if (b.address) b.address = String(b.address).split(',').slice(-2).join(',').trim();
     } else if (['completed', 'cancelled'].includes(b.status)) {
       delete b.user.phone;
@@ -379,8 +410,8 @@ function forPartner(booking, providerId) {
 }
 
 /** Customer: their fixed service code, and changing it. */
-exports.getMyServiceCode = asyncHandler(async (req, res) => ok(res, { code: await serviceCode.codeFor(req.user._id) }, 'Service code'));
-exports.changeMyServiceCode = asyncHandler(async (req, res) => ok(res, { code: await serviceCode.changeCode(req.user._id) }, 'Service code changed'));
+exports.getMyServiceCode = asyncHandler(async (req, res) => ok(res, { code: await serviceCode.codeFor(req.user._id) }, 'Start code'));
+exports.changeMyServiceCode = asyncHandler(async (req, res) => ok(res, { code: await serviceCode.changeCode(req.user._id) }, 'Start code changed'));
 
 exports.getAvailability = asyncHandler(async (req, res) => {
   const context = await getAvailabilityContext(req.query);
@@ -395,7 +426,7 @@ exports.getAvailability = asyncHandler(async (req, res) => {
     currency: context.items[0]?.service.currency || 'INR',
     slots,
     available: slots.length > 0,
-    reason: slots.length ? null : 'No provider is available for the selected services, date, and location.',
+    reason: slots.length ? null : 'No provider is available for the selected treatments, date, and location.',
   }, 'Availability checked');
 });
 
@@ -474,7 +505,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
     });
     if (selectedServiceMode === 'home' && availabilityContext.coverageEnabled &&
         !availabilityContext.coverageAreas.length) {
-      throw ApiError.badRequest('Home service is not available at this location.');
+      throw ApiError.badRequest('Home visits are not available at this location.');
     }
     if (req.body.providerId && !isFreeTestBooking) {
       const allSlots = slotsByProvider(availabilityContext, bookingDate);
@@ -530,17 +561,17 @@ exports.createBooking = asyncHandler(async (req, res) => {
     try {
       homeCoordinates = parseCoordinates(req.body.latitude ?? userLat, req.body.longitude ?? userLng);
     } catch (_) {
-      throw ApiError.badRequest('Pin your exact location on the map to check home-service availability.');
+      throw ApiError.badRequest('Pin your exact location on the map to check home visit availability.');
     }
     coverageAreas = await findCoveringAreas(homeCoordinates.latitude, homeCoordinates.longitude);
     if (!coverageAreas.length) {
-      throw ApiError.badRequest('Home service is not available at this location.');
+      throw ApiError.badRequest('Home visits are not available at this location.');
     }
   } else if ((req.body.latitude ?? userLat) != null || (req.body.longitude ?? userLng) != null) {
     try {
       homeCoordinates = parseCoordinates(req.body.latitude ?? userLat, req.body.longitude ?? userLng);
     } catch (_) {
-      throw ApiError.badRequest('Provide valid latitude and longitude to check home-service availability.');
+      throw ApiError.badRequest('Provide valid latitude and longitude to check home visit availability.');
     }
   }
 
@@ -553,9 +584,19 @@ exports.createBooking = asyncHandler(async (req, res) => {
   const awaitingPayment = paymentMode === 'pay_online' && bookingAmount > 0;
 
   let booking;
+  let previousFeePaise = 0;
   try {
+    // A cancellation fee the customer still owes is added here. All of it is
+    // Macaw's, so the partner's earning stays the same.
+    previousFeePaise = bookingAmount > 0 ? await bookingCancel.claimDues(req.user._id, req.body.acceptDuesPaise) : 0;
     booking = await Booking.create({
-    money: { ...money, reservedPaise: 0, settledAs: null, settledAt: null },
+    money: {
+      ...money,
+      grossPaise: money.grossPaise + previousFeePaise,
+      platformSharePaise: money.platformSharePaise + previousFeePaise,
+      reservedPaise: 0, settledAs: null, settledAt: null,
+    },
+    previousFeePaise,
     awaitingPayment,
     ...(groupedRequest ? { _id: bookingId, requestFingerprint } : {}),
     user: req.user._id,
@@ -572,7 +613,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
     stylist: stylist || null,
     date: bookingDate,
     time,
-    amount: bookingAmount,
+    amount: bookingAmount + previousFeePaise / 100,
     address: homeAddress || address,
     homeAddress: homeAddress || undefined,
     notes,
@@ -589,6 +630,9 @@ exports.createBooking = asyncHandler(async (req, res) => {
       : {}),
     });
   } catch (error) {
+    if (previousFeePaise) {
+      await User.updateOne({ _id: req.user._id }, { $inc: { cancellationDuesPaise: previousFeePaise } }).catch(() => {});
+    }
     if (chosenProvider) {
       await releaseProviderTime(chosenProvider._id, bookingDate, bookingId).catch(() => {});
     }
@@ -606,7 +650,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
       bookingId: booking._id.toString(),
       serviceName: groupedRequest
         ? selection.items.map((item) => item.service.name).join(', ')
-        : booking.service?.name || 'your service',
+        : booking.service?.name || 'your treatment',
       date: bookingDate,
       time,
       bookingType: selectedBookingType,
@@ -631,7 +675,7 @@ exports.createBooking = asyncHandler(async (req, res) => {
       bookingId: booking._id.toString(),
       serviceName: groupedRequest
         ? selection.items.map((item) => item.service.name).join(', ')
-        : booking.service?.name || 'a service',
+        : booking.service?.name || 'a treatment',
       userFirstName: req.user.firstName || 'Customer',
       date: bookingDate,
       time,
@@ -694,15 +738,18 @@ exports.getUserBookings = asyncHandler(async (req, res) => {
   const filter = { user: req.user._id };
   if (status) filter.status = status;
   const bookings = await Booking.find(filter)
-    .select('+completionCode')
+    .select('+completionCode +partnerCancels')
     .populate('service', 'name price image images duration category')
     .populate('services.service', 'name price image images duration category')
     .populate('stylist', 'name profileImage rating')
-    .populate('provider', 'displayName avatar rating')
+    .populate('provider', 'displayName avatar rating totalReviews')
     .sort({ createdAt: -1 }).limit(+limit).skip((+page - 1) * +limit);
   const out = bookings.map((b) => {
     const o = b.toObject();
-    if (!ACTIVE_FOR_CUSTOMER_CODE.includes(o.status)) delete o.completionCode;
+    if (!customerCodeVisible(o)) delete o.completionCode;
+    // The professional who accepted had to cancel, and we are asking others.
+    o.partnerDroppedOut = o.status === 'pending' && (o.partnerCancels || []).length > 0;
+    delete o.partnerCancels; // their reason and fee stay private
     return o;
   });
   return ok(res, out, 'Bookings fetched');
@@ -716,19 +763,19 @@ const LOCATION_FRESH_MS = 30 * 60 * 1000;
 exports.getBookingTracking = asyncHandler(async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) throw ApiError.badRequest('Invalid booking id');
   const booking = await Booking.findOne({ _id: req.params.id, user: req.user._id })
-    .select('+userLocation +completionCode status provider date time updatedAt')
+    .select('userLocation +completionCode status bookingType serviceMode serviceStartedAt serviceMinutes provider date time updatedAt')
     .lean();
   if (!booking) throw ApiError.notFound('Booking not found');
   let provider = null;
   let providerLocation = null;
   if (booking.provider) {
     const p = await Provider.findById(booking.provider)
-      .select('displayName avatar rating location locationUpdatedAt').lean();
+      .select('displayName avatar rating totalReviews location locationUpdatedAt').lean();
     if (p) {
-      provider = { name: p.displayName || '', avatar: p.avatar || '', rating: p.rating || 0 };
+      provider = { name: p.displayName || '', avatar: p.avatar || '', rating: p.rating || 0, totalReviews: p.totalReviews || 0 };
       const [lng, lat] = p.location?.coordinates || [];
       const fresh = p.locationUpdatedAt && Date.now() - new Date(p.locationUpdatedAt).getTime() < LOCATION_FRESH_MS;
-      if (booking.status === 'confirmed' && fresh && (lat || lng)) {
+      if (isTravelling(booking) && fresh && (lat || lng)) {
         providerLocation = { lat, lng, updatedAt: p.locationUpdatedAt };
       }
     }
@@ -736,12 +783,35 @@ exports.getBookingTracking = asyncHandler(async (req, res) => {
   const [uLng, uLat] = booking.userLocation?.coordinates || [];
   return ok(res, {
     status: booking.status,
+    serviceMode: booking.serviceMode || 'salon',
+    bookingType: booking.bookingType || 'scheduled',
     provider,
     providerLocation,
     customerLocation: (uLat || uLng) ? { lat: uLat, lng: uLng } : null,
-    completionCode: TRACKABLE.includes(booking.status) ? booking.completionCode || null : null,
+    completionCode: customerCodeVisible(booking) ? booking.completionCode || null : null,
+    serviceStartedAt: booking.serviceStartedAt || null,
+    serviceMinutes: booking.serviceMinutes || null,
     updatedAt: booking.updatedAt,
   }, 'Booking tracking');
+});
+
+// The road, distance and drive time for the live map. For the booking's own
+// customer and its own partner, and only while the partner is on the way.
+exports.getBookingRoute = asyncHandler(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) throw ApiError.badRequest('Invalid booking id');
+  const booking = await Booking.findById(req.params.id)
+    .select('userLocation user status bookingType serviceMode serviceStartedAt provider').lean();
+  const partner = booking?.provider
+    ? await Provider.findById(booking.provider).select('user location locationUpdatedAt').lean() : null;
+  const me = String(req.user._id);
+  if (!booking || (String(booking.user) !== me && String(partner?.user) !== me)) throw ApiError.notFound('Booking not found');
+
+  const [lng, lat] = partner?.location?.coordinates || [];
+  const [toLng, toLat] = booking.userLocation?.coordinates || [];
+  const fresh = partner?.locationUpdatedAt && Date.now() - new Date(partner.locationUpdatedAt).getTime() < LOCATION_FRESH_MS;
+  const route = isTravelling(booking) && fresh && (lat || lng) && (toLat || toLng)
+    ? await tripRoute(booking._id, { lat, lng }, { lat: toLat, lng: toLng }) : null;
+  return ok(res, route, 'Booking route');
 });
 
 exports.getProviderBookings = asyncHandler(async (req, res) => {
@@ -846,7 +916,7 @@ exports.getProviderBookings = asyncHandler(async (req, res) => {
         if (!standardServiceIds.every((serviceId) => offeredServiceIds.has(serviceId))) return false;
       }
       // Pay-after-service requests they can't cover go to other partners.
-      if (booking.paymentStatus !== 'paid' && (booking.money?.platformSharePaise || 0) > cover) return false;
+      if (booking.paymentStatus !== 'paid' && partnerMoney.coverShare(booking) > cover) return false;
       if (booking.serviceMode !== 'home' || !hasProviderLocation) return true;
       if (booking.dispatchStage != null && booking.dispatchStage < 1) return false;
       const coordinates = booking.userLocation?.coordinates;
@@ -872,8 +942,7 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
   if (!provider) throw ApiError.forbidden('Only active providers can accept bookings');
 
   // ── One-active-order rule ─────────────────────────────────────────────────
-  const activeStatuses = ['confirmed', 'in-progress', 'reached'];
-  const alreadyActive = await Booking.findOne({ provider: provider._id, status: { $in: activeStatuses } });
+  const alreadyActive = await Booking.findOne(busyNowFilter(provider._id));
   if (alreadyActive) {
     throw ApiError.conflict('You already have an active booking. Complete it before accepting a new one.');
   }
@@ -901,26 +970,26 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
   const freeTestServiceIds = new Set(freeTestServices.map((service) => String(service._id)));
   const standardServiceIds = requestedServiceIds.filter((serviceId) => !freeTestServiceIds.has(serviceId));
   if (!standardServiceIds.every((serviceId) => offeredServices.has(serviceId))) {
-    throw ApiError.forbidden('You are not assigned to provide every service in this booking.');
+    throw ApiError.forbidden('You are not assigned to provide every treatment in this booking.');
   }
   assertFutureBooking(pendingBooking.date, pendingBooking.time);
   if (pendingBooking.serviceMode === 'home') {
     const coordinates = pendingBooking.userLocation?.coordinates;
     if (!Array.isArray(coordinates) || coordinates.length !== 2 ||
         !Number.isFinite(coordinates[0]) || !Number.isFinite(coordinates[1])) {
-      throw ApiError.badRequest('This home-service booking has no valid pinned location.');
+      throw ApiError.badRequest('This home booking has no valid pinned location.');
     }
     if (await isCoverageEnabled()) {
       const activeAreas = await findCoveringAreas(coordinates[1], coordinates[0]);
       if (!activeAreas.length) {
-        throw ApiError.forbidden('Home service is not available at this customer location.');
+        throw ApiError.forbidden('Home visits are not available at this customer location.');
       }
     }
 
     const providerCoordinates = provider.location?.coordinates;
     if (!Array.isArray(providerCoordinates) || providerCoordinates.length !== 2 ||
         !Number.isFinite(Number(providerCoordinates[0])) || !Number.isFinite(Number(providerCoordinates[1]))) {
-      throw ApiError.forbidden('Your current location is required to accept this home-service booking.');
+      throw ApiError.forbidden('Your current location is required to accept this home booking.');
     }
     const distance = distanceMetres(
       Number(providerCoordinates[1]),
@@ -953,7 +1022,7 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
     if (!slotReservation.existing) {
       await releaseProviderTime(provider._id, pendingBooking.date, pendingBooking._id).catch(() => {});
     }
-    throw ApiError.forbidden('To take pay-after-service bookings, clear your dues or add a security deposit in Earnings.');
+    throw ApiError.forbidden('To take pay-after-visit bookings, clear your dues or add a security deposit in Earnings.');
   }
 
   const booking = await Booking.findOneAndUpdate(
@@ -964,7 +1033,7 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
       declinedBy: { $ne: provider._id },
       $or: [{ provider: null }, { provider: provider._id }],
     },
-    { provider: provider._id, status: 'confirmed', completionCode: await serviceCode.codeFor(pendingBooking.user), completionCodeAttempts: 0 }, { new: true }
+    { provider: provider._id, status: 'confirmed', acceptedAt: new Date(), completionCode: await serviceCode.codeFor(pendingBooking.user), completionCodeAttempts: 0 }, { new: true }
   ).populate('user', 'firstName lastName phone')
    .populate('service', 'name price duration image')
    .populate('services.service', 'name price duration image')
@@ -977,11 +1046,19 @@ exports.acceptBooking = asyncHandler(async (req, res) => {
     throw ApiError.notFound('Booking not found, already assigned, or not pending');
   }
   try {
-    await Notif.bookingConfirmed(booking.user._id, {
-      bookingId: booking._id.toString(),
-      serviceName: bookingServiceName(booking),
-      date: booking.date,
-    });
+    if (isTravelling(booking)) {
+      await Notif.providerOnTheWay(booking.user._id, {
+        bookingId: booking._id.toString(),
+        providerName: provider.displayName || 'Your professional',
+        eta: `by ${booking.time}`,
+      });
+    } else {
+      await Notif.bookingConfirmed(booking.user._id, {
+        bookingId: booking._id.toString(),
+        serviceName: bookingServiceName(booking),
+        date: booking.date,
+      });
+    }
   } catch (_) {}
   const bookingMoney = await partnerMoney.moneyOf(booking._id);
   const plain = typeof booking.toObject === 'function' ? booking.toObject() : booking;
@@ -1025,6 +1102,11 @@ exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
     throw ApiError.conflict(`Cannot mark this booking as ${status} from its current status.`);
   }
 
+  if (status === 'in-progress') {
+    const other = await Booking.findOne({ ...busyNowFilter(provider._id), _id: { $ne: currentBooking._id } });
+    if (other && String(other._id) !== String(currentBooking._id)) throw ApiError.conflict('Finish the booking you are on first, then start this one.');
+  }
+
   // Home-visit arrival is GPS-gated when the customer pinned a location.
   if (status === 'reached') {
     const userCoords = currentBooking.userLocation?.coordinates;
@@ -1042,20 +1124,38 @@ exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
     }
   }
 
-  if (status === 'completed') {
-    const cfg = await partnerMoney.settings();
+  // The customer's code is checked once, when the service starts. Partner App
+  // 1.0.1 and older ask for it at the end instead: they mark the arrival without
+  // a code, so the start is not recorded and finishing needs the code.
+  const cfg = await partnerMoney.settings();
+  const sentCode = String(req.body.startCode || req.body.completionCode || '').trim();
+  const codeAtTheEnd = cfg.requireCompletionCode && req.body.startCode === undefined && !sentCode
+    && status === serviceStartStatus(currentBooking);
+  const startsService = status === serviceStartStatus(currentBooking) && !codeAtTheEnd;
+  if (startsService || (status === 'completed' && !serviceHasStarted(currentBooking))) {
     // With the setting on, the code is required; with it off, a code that is
     // sent is still checked (and counted), so guessing never helps.
-    const given = String(req.body.completionCode || '').trim();
+    const given = sentCode;
     if (cfg.requireCompletionCode || given) {
       const result = await serviceCode.checkCode(currentBooking._id, given);
       if (!result.ok) {
-        if (result.locked) throw ApiError.tooMany('Too many wrong codes. Please call Macaw support to finish this job.');
+        if (result.locked) throw ApiError.tooMany('Too many wrong codes. Please call Macaw support to start this job.');
         throw ApiError.badRequest(given
           ? `That code is wrong. ${result.left} ${result.left === 1 ? 'try' : 'tries'} left. Ask the customer for the code in their Macaw app.`
-          : 'Ask the customer for the 4-digit code shown in their app to finish this job.');
+          : 'Ask the customer for the 4-digit code shown in their app to start this job.');
       }
     }
+  }
+  let statusUpdate = { status };
+  if (status === 'in-progress' && isHomeVisit) statusUpdate = { status, onTheWayAt: new Date() };
+  if (status === 'completed') statusUpdate = { status, completedAt: new Date() };
+  else if (startsService) {
+    let minutes = totalServiceMinutes(currentBooking);
+    if (!minutes && currentBooking.service) {
+      const main = await Service.findById(currentBooking.service).select('duration').lean().catch(() => null);
+      minutes = Number(main?.duration || 0);
+    }
+    statusUpdate = { status, serviceStartedAt: new Date(), serviceMinutes: minutes };
   }
 
   const expectedStatusFilter = expectedStatuses.length === 1
@@ -1063,7 +1163,7 @@ exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
     : { $in: expectedStatuses };
   const booking = await Booking.findOneAndUpdate(
     { _id: req.params.id, provider: provider._id, status: expectedStatusFilter },
-    status === 'completed' ? { status, completedAt: new Date() } : { status },
+    statusUpdate,
     { new: true }
   ).populate('user', 'firstName lastName phone')
    .populate('service', 'name price')
@@ -1084,10 +1184,12 @@ exports.updateProviderBookingStatus = asyncHandler(async (req, res) => {
   } else if (status === 'in-progress') {
     Notif.providerOnTheWay(booking.user._id, { bookingId: booking._id, providerName: provider.displayName || 'Your provider', eta: '30 minutes' }).catch(() => {});
   } else if (status === 'reached') {
-    // Notify user that provider has arrived
+    // Arrived, and with the code entered the appointment has begun.
     Notif.sendToUser(booking.user._id, {
-      title: '🎉 Provider Arrived!',
-      body:  `${provider.displayName || 'Your provider'} has arrived at your location.`,
+      title: booking.serviceStartedAt ? 'Your appointment has started' : 'Your professional has arrived',
+      body:  booking.serviceStartedAt
+        ? `${provider.displayName || 'Your professional'} has begun. Sit back and relax.`
+        : `${provider.displayName || 'Your professional'} is at your address.`,
       data:  { bookingId: booking._id.toString() },
     }).catch(() => {});
   }
@@ -1126,11 +1228,11 @@ exports.assignProvider = asyncHandler(async (req, res) => {
     if (!slotReservation.existing) {
       await releaseProviderTime(provider._id, pendingBooking.date, pendingBooking._id).catch(() => {});
     }
-    throw ApiError.conflict('This partner does not have enough with Macaw to cover a pay-after-service booking. Choose another partner, or assign anyway (overrideCover).');
+    throw ApiError.conflict('This partner does not have enough with Macaw to cover a pay-after-visit booking. Choose another partner, or assign anyway (overrideCover).');
   }
   const booking = await Booking.findOneAndUpdate(
     { _id: pendingBooking._id, provider: pendingBooking.provider || null, status: pendingBooking.status },
-    { provider: providerId, status: 'confirmed', awaitingPayment: false, ...(pendingBooking.status === 'pending' ? { completionCode: await serviceCode.codeFor(pendingBooking.user), completionCodeAttempts: 0 } : {}) },
+    { provider: providerId, status: 'confirmed', acceptedAt: new Date(), awaitingPayment: false, ...(pendingBooking.status === 'pending' ? { completionCode: await serviceCode.codeFor(pendingBooking.user), completionCodeAttempts: 0 } : {}) },
     { new: true }
   ).populate('user', 'firstName lastName phone')
    .populate('service', 'name price')
@@ -1196,25 +1298,31 @@ exports.rejectBooking = asyncHandler(async (req, res) => {
 });
 
 exports.getAllBookings = asyncHandler(async (req, res) => {
-  const { status, page = 1, limit = 50 } = req.query;
+  const { status } = req.query;
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
   const filter = {};
-  if (status) filter.status = status;
-  const total    = await Booking.countDocuments(filter);
+  if (status) filter.status = String(status);
+  const [total, byStatus] = await Promise.all([
+    Booking.countDocuments(filter),
+    Booking.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
+  ]);
+  const counts = Object.fromEntries(byStatus.map((s) => [s._id, s.n]));
   const bookings = await Booking.find(filter)
     .populate('user', 'firstName lastName email phone')
     .populate('service', 'name price')
     .populate('services.service', 'name price duration')
     .populate('stylist', 'name profileImage')
     .populate('provider', 'displayName avatar')
-    .sort({ createdAt: -1 }).limit(+limit).skip((+page - 1) * +limit);
-  return ok(res, { total, data: bookings }, 'All bookings fetched');
+    .sort({ createdAt: -1 }).limit(limit).skip((page - 1) * limit);
+  return ok(res, { total, counts, data: bookings }, 'All bookings fetched');
 });
 
 exports.updateBookingStatus = asyncHandler(async (req, res) => {
   const { status, cancelReason } = req.body;
   const STATUSES = ['pending', 'confirmed', 'in-progress', 'reached', 'completed', 'cancelled'];
   if (!STATUSES.includes(status)) throw ApiError.badRequest('Unknown booking status.');
-  const before = await Booking.findById(req.params.id).select('status paymentStatus');
+  const before = await Booking.findById(req.params.id).select('status paymentStatus amount previousFeePaise');
   if (!before) throw ApiError.notFound('Booking not found');
   if (['completed', 'cancelled'].includes(before.status) && before.status !== status) {
     throw ApiError.conflict(`This booking is already ${before.status} and can't be changed.`);
@@ -1223,7 +1331,10 @@ exports.updateBookingStatus = asyncHandler(async (req, res) => {
   if (cancelReason) update.cancelReason = String(cancelReason).slice(0, 300);
   if (status === 'cancelled') {
     update.cancelledBy = 'admin';
-    if (before.paymentStatus === 'paid') update.refundStatus = 'pending';
+    if (before.paymentStatus === 'paid') {
+      update.refundStatus = 'pending';
+      update.refundAmountPaise = bookingCancel.refundPaise(before);
+    }
   }
   if (status === 'completed') update.completedAt = new Date();
   const booking = await Booking.findByIdAndUpdate(req.params.id, update, { new: true })
@@ -1236,33 +1347,125 @@ exports.updateBookingStatus = asyncHandler(async (req, res) => {
     await releaseProviderTimeSafely(booking.provider._id || booking.provider, booking.date, booking._id);
   }
   if (status === 'completed') await partnerMoney.settleCompletedBooking(booking._id);
-  if (status === 'cancelled') await partnerMoney.releaseCover(booking._id);
+  if (status === 'cancelled') {
+    await partnerMoney.releaseCover(booking._id);
+    await bookingCancel.restoreDues(booking._id);
+  }
   return ok(res, booking, 'Booking status updated');
 });
+
+// A cancellation fee still owed; it goes on the next booking.
+exports.getMyDues = asyncHandler(async (req, res) => {
+  const user = await User.findById(req.user._id).select('cancellationDuesPaise').lean();
+  const duesPaise = user?.cancellationDuesPaise || 0;
+  return ok(res, { duesPaise, duesRupees: duesPaise / 100 }, 'Dues');
+});
+
+// What cancelling costs right now, for the customer or the professional on it.
+exports.getCancelTerms = asyncHandler(async (req, res) => {
+  const booking = await Booking.findById(req.params.id)
+    .select('user provider status serviceMode bookingType acceptedAt updatedAt serviceStartedAt').lean();
+  if (!booking) throw ApiError.notFound('Booking not found');
+  let who = String(booking.user) === String(req.user._id) ? 'customer' : null;
+  if (!who && booking.provider) {
+    const provider = await Provider.findOne({ user: req.user._id }).select('_id').lean();
+    if (provider && String(provider._id) === String(booking.provider)) who = 'partner';
+  }
+  if (!who) throw ApiError.notFound('Booking not found');
+  return ok(res, await bookingCancel.termsFor(booking, who), 'Cancel terms');
+});
+
+// The app shows the fee first and sends back the amount the person agreed
+// to, so nobody is charged a fee they did not see.
+function checkFeeAgreed(terms, body) {
+  if (!terms.canCancel) throw ApiError.badRequest(terms.message);
+  if (terms.feePaise && Number(body?.acceptFeePaise) !== terms.feePaise) throw ApiError.conflict(terms.message);
+}
 
 exports.cancelBooking = asyncHandler(async (req, res) => {
   const booking = await Booking.findOne({ _id: req.params.id, user: req.user._id });
   if (!booking) throw ApiError.notFound('Booking not found');
-  if (booking.status === 'completed') throw ApiError.badRequest('Cannot cancel a completed booking');
   if (booking.status === 'cancelled') return ok(res, booking, 'Booking already cancelled');
-  // Once the professional is on the way or at the door, cancelling goes through support.
-  if (['in-progress', 'in_progress', 'reached'].includes(booking.status)) {
-    throw ApiError.badRequest('Your professional is already on the way. Please contact Macaw support to cancel.');
+  if (booking.status === 'completed') throw ApiError.badRequest('Cannot cancel a completed booking');
+  const terms = await bookingCancel.termsFor(booking, 'customer');
+  checkFeeAgreed(terms, req.body);
+  const fee = terms.feePaise;
+  const paid = booking.paymentStatus === 'paid';
+  const set = {
+    status: 'cancelled', cancelledBy: 'customer', awaitingPayment: false,
+    cancelReason: String(req.body.reason || 'Cancelled by user').slice(0, 300),
+    cancellationFeePaise: fee, cancellationFeeBy: fee ? 'customer' : null,
+  };
+  if (paid) { set.refundStatus = 'pending'; set.refundAmountPaise = bookingCancel.refundPaise(booking, fee); }
+  // Only if nothing changed meanwhile (the professional may have just arrived or started).
+  const cancelled = await Booking.findOneAndUpdate(
+    { _id: booking._id, user: req.user._id, status: booking.status, serviceStartedAt: booking.serviceStartedAt || null },
+    { $set: set }, { new: true },
+  );
+  if (!cancelled) throw ApiError.conflict('Your booking just changed. Please check it and try again.');
+  // A pay-after customer has paid nothing yet, so the fee is kept on their account.
+  if (fee && !paid) await User.updateOne({ _id: booking.user }, { $inc: { cancellationDuesPaise: fee } });
+  await bookingCancel.restoreDues(cancelled._id);
+  if (cancelled.provider) {
+    await releaseProviderTimeSafely(cancelled.provider, cancelled.date, cancelled._id);
+    const partner = await Provider.findById(cancelled.provider).select('user').lean();
+    if (partner?.user) {
+      Notif.sendToUser(partner.user, {
+        title: 'Booking cancelled',
+        body: `The customer cancelled ${bookingServiceName(cancelled)}. You don\u2019t need to go.`,
+        data: { screen: 'ProviderBookings', bookingId: String(cancelled._id), type: 'booking_cancelled' },
+        channel: CH.PROVIDER, priority: 'high',
+      }).catch(() => {});
+    }
   }
-  booking.status       = 'cancelled';
-  booking.cancelledBy  = 'customer';
-  booking.cancelReason = String(req.body.reason || 'Cancelled by user').slice(0, 300);
-  booking.awaitingPayment = false;
-  if (booking.paymentStatus === 'paid') booking.refundStatus = 'pending';
-  await booking.save();
-  if (booking.provider) {
-    await releaseProviderTimeSafely(booking.provider._id || booking.provider, booking.date, booking._id);
-  }
-  await partnerMoney.releaseCover(booking._id, booking.provider);
-  Notif.bookingCancelled(booking.user, {
-    bookingId: booking._id, serviceName: bookingServiceName(booking), reason: booking.cancelReason,
+  await partnerMoney.releaseCover(cancelled._id, cancelled.provider);
+  Notif.bookingCancelled(cancelled.user, {
+    bookingId: cancelled._id, serviceName: bookingServiceName(cancelled), reason: cancelled.cancelReason,
   }).catch(() => {});
-  return ok(res, booking, 'Booking cancelled');
+  return ok(res, cancelled, fee ? `Booking cancelled. A \u20b9${fee / 100} cancellation fee applies.` : 'Booking cancelled');
+});
+
+// The professional drops a booking they accepted. The customer keeps it: it
+// goes back to finding another professional.
+exports.partnerCancelBooking = asyncHandler(async (req, res) => {
+  const provider = await Provider.findOne({ user: req.user._id, status: 'active' });
+  if (!provider) throw ApiError.forbidden('Only active partners can cancel bookings');
+  const booking = await Booking.findOne({ _id: req.params.id, provider: provider._id });
+  if (!booking) throw ApiError.notFound('Booking not found or not assigned to you');
+  if (booking.status === 'pending') throw ApiError.badRequest('You have not accepted this booking.');
+  const terms = await bookingCancel.termsFor(booking, 'partner');
+  checkFeeAgreed(terms, req.body);
+  const { declinedBy = [] } = await Booking.findById(booking._id).select('+declinedBy').lean();
+  const refused = [...declinedBy, provider._id];
+  const released = await Booking.findOneAndUpdate(
+    { _id: booking._id, provider: provider._id, status: booking.status, serviceStartedAt: booking.serviceStartedAt || null },
+    {
+      // Everyone nearby is asked again, except those who said no.
+      $set: {
+        provider: null, status: 'pending', acceptedAt: null, onTheWayAt: null,
+        dispatchStage: 0, dispatchRadiusKm: 0, dispatchLastNotifiedAt: new Date(), notifiedProviders: refused,
+      },
+      $addToSet: { declinedBy: provider._id },
+      $push: { partnerCancels: { provider: provider._id, feePaise: terms.feePaise, reason: String(req.body.reason || '').slice(0, 300), at: new Date() } },
+    },
+    { new: true },
+  );
+  if (!released) throw ApiError.conflict('Booking status changed. Refresh and try again.');
+  await releaseProviderTimeSafely(provider._id, booking.date, booking._id);
+  await partnerMoney.releaseCover(booking._id, provider._id);
+  if (terms.feePaise) {
+    await partnerMoney.post(provider._id, {
+      type: 'cancel_fee', amountPaise: -terms.feePaise, key: `cancel-fee:${booking._id}:${provider._id}`,
+      booking: booking._id, note: 'Cancelled after setting off',
+    });
+  }
+  sendToPartners(booking._id).catch((e) => logger.warn('[Booking] asking other partners failed:', e.message));
+  Notif.sendToUser(booking.user, {
+    title: 'Finding you another professional',
+    body: `Your professional can\u2019t make it. We\u2019re finding you another one for ${bookingServiceName(booking)}.`,
+    data: { screen: 'Tracking', bookingId: String(booking._id) }, channel: CH.BOOKINGS, priority: 'high',
+  }).catch(() => {});
+  return ok(res, forPartner(released, provider._id), terms.feePaise ? `Booking cancelled. \u20b9${terms.feePaise / 100} will be taken from your balance.` : 'Booking cancelled');
 });
 
 exports.getRebookingSuggestions = asyncHandler(async (req, res) => {
@@ -1281,6 +1484,18 @@ exports.submitReview = asyncHandler(async (req, res) => {
   if (booking.review && booking.review.rating) throw ApiError.conflict('You have already submitted a review for this booking');
   booking.review = { rating: Number(rating), comment: (comment || '').trim().slice(0, 500), createdAt: new Date() };
   await booking.save();
+  // The professional's stars come from every review they have.
+  if (booking.provider) {
+    try {
+      const [r] = await Booking.aggregate([
+        { $match: { provider: booking.provider, status: 'completed', 'review.rating': { $gte: 1 } } },
+        { $group: { _id: null, average: { $avg: '$review.rating' }, count: { $sum: 1 } } },
+      ]);
+      if (r) await Provider.updateOne({ _id: booking.provider }, { $set: { rating: Math.round(r.average * 10) / 10, totalReviews: r.count } });
+    } catch (e) {
+      logger.warn('[Reviews] rating not updated:', e.message);
+    }
+  }
   // Award loyalty bonus for writing a review (fire-and-forget)
   loyalty.earnBonus(req.user._id, 'write_review', booking._id).catch((e) => logger.warn('[Loyalty] review bonus failed:', e.message));
   return ok(res, booking.review, 'Review submitted successfully');

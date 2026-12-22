@@ -46,9 +46,9 @@ const sanitizeUser = (user) => {
 /**
  * Build pagination query params
  */
-const parsePagination = (query) => {
+const parsePagination = (query, maxLimit = 50) => {
   const page = Math.max(1, parseInt(query.page, 10) || 1);
-  const limit = Math.min(50, Math.max(1, parseInt(query.limit, 10) || 10));
+  const limit = Math.min(maxLimit, Math.max(1, parseInt(query.limit, 10) || 10));
   const skip = (page - 1) * limit;
   return { page, limit, skip };
 };

@@ -1,6 +1,7 @@
 const express = require('express');
 const router  = express.Router();
 const { protect, authorize } = require('../middleware/auth');
+const asyncHandler = require('../utils/asyncHandler');
 
 /**
  * DANGER ZONE — superadmin-only data purge.
@@ -97,5 +98,24 @@ router.post('/backfill-product-details', protect, authorize('admin', 'superadmin
     return res.status(500).json({ success: false, message: err.message });
   }
 });
+
+/**
+ * GET  /api/v1/admin-maintenance/generated-details → how many products carry the standard texts
+ * POST /api/v1/admin-maintenance/clear-generated-details → empties them, nothing else
+ */
+router.get('/generated-details', protect, authorize('admin', 'superadmin'), asyncHandler(async (req, res) => {
+  const Product = require('../models/Product');
+  const { generatedTextFilters } = require('../services/productDetailGenerator');
+  const count = await Product.countDocuments({ $or: generatedTextFilters().map(({ field, match }) => ({ [field]: match })) });
+  res.json({ success: true, data: { count } });
+}));
+router.post('/clear-generated-details', protect, authorize('admin', 'superadmin'), asyncHandler(async (req, res) => {
+  const Product = require('../models/Product');
+  const { generatedTextFilters } = require('../services/productDetailGenerator');
+  const filters = generatedTextFilters();
+  const count = await Product.countDocuments({ $or: filters.map(({ field, match }) => ({ [field]: match })) });
+  for (const { field, match, empty } of filters) await Product.updateMany({ [field]: match }, { $set: { [field]: empty } });
+  res.json({ success: true, message: `Removed from ${count} products`, data: { count } });
+}));
 
 module.exports = router;

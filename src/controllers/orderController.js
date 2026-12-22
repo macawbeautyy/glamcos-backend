@@ -8,8 +8,9 @@ const asyncHandler = require('../utils/asyncHandler');
 const { parsePagination } = require('../utils/helpers');
 const { Notif } = require('../services/notifications');
 const wallet = require('../services/walletService');
+const { releaseStock } = require('../services/orderStock');
 
-const DEFAULT_DELIVERY_FEE  = 49;        // ₹ flat
+const DEFAULT_DELIVERY_FEE  = 0;         // ₹ flat; shipping is off for now, as the apps show
 const FREE_DELIVERY_AT      = 499;       // orders above this total get free delivery
 
 /**
@@ -264,13 +265,7 @@ const cancelOrder = asyncHandler(async (req, res) => {
     throw ApiError.badRequest(`Cannot cancel an order in status '${order.status}'`);
   }
 
-  // Restore stock for tracked items
-  for (const line of order.items) {
-    await Product.updateOne(
-      { _id: line.product, trackInventory: true },
-      { $inc: { stock: line.quantity, totalSold: -line.quantity } }
-    );
-  }
+  await releaseStock(order);
 
   order.status        = 'cancelled';
   order.cancelReason  = reason;
@@ -373,6 +368,27 @@ const updateOrderStatus = asyncHandler(async (req, res) => {
     if (!isAdmin) {
       throw ApiError.forbidden('Only admins can update the whole-order status');
     }
+    const CLOSED = ['cancelled', 'refunded'];
+    if (CLOSED.includes(order.status) && order.status !== status) {
+      throw ApiError.conflict(`This order is already ${order.status} and can't be changed.`);
+    }
+    if (status === 'cancelled' && order.status !== 'cancelled') {
+      if (!['pending', 'confirmed', 'processing'].includes(order.status)) {
+        throw ApiError.conflict('This order has already left. Mark it returned instead.');
+      }
+      await releaseStock(order);
+      order.cancelledAt = new Date();
+    }
+    if (['cancelled', 'refunded'].includes(status) && order.payment.status === 'paid') {
+      order.payment.status = 'refunded';
+      order.payment.refundAmount = order.total;
+      order.payment.refundedAt = new Date();
+    }
+    // Cash on delivery is collected when the parcel is handed over.
+    if (status === 'delivered' && order.payment.method === 'cod' && order.payment.status === 'pending') {
+      order.payment.status = 'paid';
+      order.payment.paidAt = new Date();
+    }
     order.status = status;
   }
 
@@ -427,7 +443,7 @@ const updateOrderStatus = asyncHandler(async (req, res) => {
  * @access  Private (Admin)
  */
 const getAllOrders = asyncHandler(async (req, res) => {
-  const { page, limit, skip } = parsePagination(req.query);
+  const { page, limit, skip } = parsePagination(req.query, 200);
   const filter = {};
   if (req.query.status)        filter.status            = req.query.status;
   if (req.query.paymentStatus) filter['payment.status'] = req.query.paymentStatus;

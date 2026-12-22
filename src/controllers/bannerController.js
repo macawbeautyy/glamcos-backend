@@ -24,7 +24,7 @@ exports.createBanner = asyncHandler(async (req, res) => {
 // PUT /api/v1/banners/:id
 exports.updateBanner = asyncHandler(async (req, res) => {
   const banner = await Banner.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
-  if (!banner) throw new ApiError(404, 'Banner not found');
+  if (!banner) throw new ApiError('Banner not found', 404);
   return ApiResponse.success(res, { data: banner, message: 'Banner updated' });
 });
 
@@ -36,7 +36,7 @@ exports.deleteBanner = asyncHandler(async (req, res) => {
 
 // POST /api/v1/banners/upload-image — admin: upload a banner image file (Cloudinary)
 exports.uploadBannerImage = asyncHandler(async (req, res) => {
-  if (!req.file) throw new ApiError(400, 'No image file provided');
+  if (!req.file) throw new ApiError('No image file provided', 400);
 
   const axios    = require('axios');
   const FormData = require('form-data');
@@ -47,7 +47,7 @@ exports.uploadBannerImage = asyncHandler(async (req, res) => {
   const apiKey       = process.env.CLOUDINARY_API_KEY;
   const apiSecret    = process.env.CLOUDINARY_API_SECRET;
 
-  if (!cloudName) throw new ApiError(503, 'Image storage not configured');
+  if (!cloudName) throw new ApiError('Image storage not configured', 503);
 
   const ext    = path.extname(req.file.originalname) || '.jpg';
   const folder = 'banners';
@@ -76,7 +76,7 @@ exports.uploadBannerImage = asyncHandler(async (req, res) => {
     });
     imageUrl = r.data.secure_url;
   } else {
-    throw new ApiError(503, 'Cloudinary credentials not configured');
+    throw new ApiError('Cloudinary credentials not configured', 503);
   }
 
   return ApiResponse.success(res, { data: { url: imageUrl }, message: 'Image uploaded successfully' });

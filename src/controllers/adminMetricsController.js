@@ -60,7 +60,7 @@ const getOverview = asyncHandler(async (req, res) => {
     customersTotal, customersNew, customersActive,
     partnersByStatus, salonsByStatus,
     bookingAgg, bookingsToday, ordersAgg, orderCollected, orderRefunds, payoutAgg, payoutPaid,
-    trendBookings, trendOrders, trendCustomers,
+    trendBookings, trendOrders, trendCustomers, bookingEarned, topProducts, topServices,
   ] = await Promise.all([
     User.countDocuments({ role: 'user', ...notDeleted }),
     User.countDocuments({ role: 'user', ...notDeleted, createdAt: inRange }),
@@ -109,6 +109,23 @@ const getOverview = asyncHandler(async (req, res) => {
     Booking.aggregate([{ $match: { createdAt: inRange } }, { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: '+05:30' } }, n: { $sum: 1 } } }]),
     Order.aggregate([{ $match: { createdAt: inRange, ...realOrder } }, { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: '+05:30' } }, n: { $sum: 1 } } }]),
     User.aggregate([{ $match: { role: 'user', ...notDeleted, createdAt: inRange } }, { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: '+05:30' } }, n: { $sum: 1 } } }]),
+    Booking.aggregate([
+      { $match: { status: 'completed', completedAt: inRange } },
+      { $group: { _id: null, n: { $sum: 1 }, value: { $sum: paise('$amount') }, macaw: { $sum: { $ifNull: ['$money.platformSharePaise', 0] } }, partners: { $sum: { $ifNull: ['$money.partnerEarningPaise', 0] } } } },
+    ]),
+    Order.aggregate([
+      { $match: { createdAt: inRange, status: { $nin: ['cancelled', 'returned', 'refunded'] } } },
+      { $unwind: '$items' },
+      { $group: { _id: '$items.product', name: { $last: '$items.name' }, sold: { $sum: '$items.quantity' }, value: { $sum: paise('$items.subtotal') } } },
+      { $sort: { value: -1 } }, { $limit: 10 },
+    ]),
+    Booking.aggregate([
+      { $match: { createdAt: inRange, status: { $ne: 'cancelled' } } },
+      { $group: { _id: '$service', booked: { $sum: 1 }, value: { $sum: paise('$amount') } } },
+      { $sort: { value: -1 } }, { $limit: 10 },
+      { $lookup: { from: 'services', localField: '_id', foreignField: '_id', as: 's' } },
+      { $project: { booked: 1, value: 1, name: { $ifNull: [{ $arrayElemAt: ['$s.name', 0] }, 'Removed service'] } } },
+    ]),
   ]);
 
   const pStatus = sumBy(partnersByStatus, 'n');
@@ -157,6 +174,10 @@ const getOverview = asyncHandler(async (req, res) => {
         collectedOnline: rupees(bm.collectedOnline),
         payAtSalonCompleted: rupees(bm.payAtSalonCompleted),
         refunded: rupees(bm.refunded),
+        completed: bookingEarned[0]?.n || 0,
+        completedValue: rupees(bookingEarned[0]?.value),
+        macawShare: rupees(bookingEarned[0]?.macaw),
+        partnerEarnings: rupees(bookingEarned[0]?.partners),
       },
       orders: {
         grossValue: rupees(om.gross),
@@ -173,6 +194,11 @@ const getOverview = asyncHandler(async (req, res) => {
     };
   }
 
+  data.top = {
+    products: topProducts.map((x) => ({ name: x.name, sold: x.sold, ...(showMoney ? { value: rupees(x.value) } : {}) })),
+    services: topServices.map((x) => ({ name: x.name, booked: x.booked, ...(showMoney ? { value: rupees(x.value) } : {}) })),
+  };
+
   data.definitions = {
     customers: 'Accounts with the customer role, deleted accounts excluded. New = created in the period. Active = signed in during the period.',
     partners: 'Service partner profiles by status, all time. Awaiting approval = pending or KYC pending.',
@@ -181,13 +207,14 @@ const getOverview = asyncHandler(async (req, res) => {
     orders: 'Shop orders created in the period. Online orders whose payment was cancelled or failed are not counted.',
     bookingGross: 'Sum of booking amounts created in the period, cancelled bookings excluded. Not money received.',
     bookingCollected: 'Booking amounts marked paid online (Razorpay verified), for bookings created in the period.',
-    bookingPayAtSalon: 'Completed pay-at-salon bookings. Paid to the partner directly; Macaw does not see this money.',
+    bookingPayAtSalon: 'Completed bookings paid after the visit. The partner collects this money.',
+    macawShare: "Macaw's commission on bookings completed in the period, fixed when each booking was made.",
+    partnerEarnings: 'What partners earned on bookings completed in the period.',
     orderGross: 'Order totals (after discounts, including delivery) created in the period, cancelled excluded.',
     orderCollected: 'Order totals whose payment was received in the period (paid date), including orders later refunded.',
     orderCod: 'Cash on delivery orders in the period not yet marked paid and not cancelled or returned.',
     orderRefunded: 'Refund amounts recorded in the period.',
     payouts: 'Seller payouts marked paid in the period; awaiting and approved are current totals.',
-    netRevenue: 'Not shown yet: platform commission on bookings is not recorded per booking. It arrives with the finance ledgers (Phase 5).',
   };
 
   return ApiResponse.success(res, { data });

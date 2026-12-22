@@ -39,6 +39,8 @@ async function settings() {
     requireCompletionCode: pm.requireCompletionCode ?? false,
     unpaidOnlineCancelMinutes: pm.unpaidOnlineCancelMinutes ?? 30,
     partnerReleaseCutoffHours: pm.partnerReleaseCutoffHours ?? 2,
+    cancellationFeePaise: pm.cancellationFeePaise ?? 1000,
+    freeCancelMinutes: pm.freeCancelMinutes ?? 2,
   };
 }
 
@@ -90,6 +92,13 @@ function coverFilter(sharePaise) {
   };
 }
 
+/**
+ * The part of Macaw's share a partner must be able to cover. An earlier
+ * cancellation fee in the amount is left out: the partner collects it from the
+ * customer, so a small balance must not stop them getting the job.
+ */
+const coverShare = (booking) => Math.max(0, (booking?.money?.platformSharePaise || 0) - (booking?.previousFeePaise || 0));
+
 /** A booking may be settled in cash unless it is already paid online. */
 const isCashPossible = (booking) => booking.paymentStatus !== 'paid';
 
@@ -98,9 +107,9 @@ const isCashPossible = (booking) => booking.paymentStatus !== 'paid';
  * Returns false when they don't have enough. Safe to call twice.
  */
 async function reserveCover(providerId, bookingId) {
-  const booking = await Booking.findById(bookingId).select('+money paymentStatus').lean();
+  const booking = await Booking.findById(bookingId).select('+money paymentStatus previousFeePaise').lean();
   if (!booking?.money) return true;
-  const share = booking.money.platformSharePaise || 0;
+  const share = coverShare(booking);
   if (!share || !isCashPossible(booking)) return true;
   if (booking.money.reservedPaise) return true;
   const taken = await Provider.updateOne(
@@ -245,7 +254,7 @@ async function summaryForPartner(provider) {
 }
 
 module.exports = {
-  toPaise, settings, computeSplit, position, coverFilter, isCashPossible,
+  toPaise, settings, computeSplit, position, coverFilter, coverShare, isCashPossible,
   reserveCover, releaseCover, post, moneyOf, settleCompletedBooking, resettleAsOnline,
   heldPaise, payablePaise, summaryForPartner, logger,
 };

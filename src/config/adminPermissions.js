@@ -45,8 +45,8 @@ const PERMISSION_GROUPS = [
     ['bookings.manage', 'Change booking status and assign partners'],
   ] },
   { key: 'commerce', label: 'Shop', permissions: [
-    ['products.view', 'View products and sellers'],
-    ['products.manage', 'Edit products and sellers'],
+    ['products.view', 'View products, reviews and sellers'],
+    ['products.manage', 'Edit products and sellers, hide reviews'],
     ['orders.view', 'View orders'],
     ['orders.manage', 'Change order status'],
   ] },
@@ -59,8 +59,8 @@ const PERMISSION_GROUPS = [
   { key: 'engagement', label: 'Notifications and content', permissions: [
     ['notifications.view', 'View notification history and templates'],
     ['notifications.send', 'Send and schedule push notifications'],
-    ['content.view', 'View banners and reels'],
-    ['content.manage', 'Edit banners and reels'],
+    ['content.view', 'View banners, reels and the Shop page'],
+    ['content.manage', 'Edit banners, reels and the Shop page'],
   ] },
   { key: 'support', label: 'Support', permissions: [
     ['support.view', 'View support conversations'],
@@ -140,7 +140,8 @@ const RULES = [
   [/.*/, /^\/auth\/admin\/analytics/, 'dashboard.view', 'dashboard.view'],
   [/.*/, /^\/auth\/admin\/users/, 'customers.view', 'customers.manage'],
   [/.*/, /^\/activity/, 'customers.view', 'customers.manage'],
-  [/.*/, /^\/(loyalty|reviews)/, 'customers.view', 'customers.manage'],
+  [/.*/, /^\/loyalty/, 'customers.view', 'customers.manage'],
+  [/.*/, /^\/reviews/, 'products.view', 'products.manage'],
   [/.*/, /^\/providers\/admin\/[^/]+\/(approve|reject|suspend|reactivate)/, null, 'partners.approve'],
   [/.*/, /^\/stylists\/[^/]+\/(approve|reject)/, null, 'partners.approve'],
   [/.*/, /^\/partner-applications\/admin\/[^/]+\/(approve|reject|review)/, null, 'partners.approve'],
@@ -153,10 +154,11 @@ const RULES = [
   [/.*/, /^\/bookings/, 'bookings.view', 'bookings.manage'],
   [/.*/, /^\/orders/, 'orders.view', 'orders.manage'],
   [/.*/, /^\/(products|sellers)/, 'products.view', 'products.manage'],
+  [/.*/, /^\/admin-maintenance\/(generated-details|clear-generated-details)/, 'products.view', 'products.manage'],
   [/.*/, /^\/notifications\/admin-badge-counts/, 'dashboard.view', 'dashboard.view'],
   [/.*/, /^\/notifications/, 'notifications.view', 'notifications.send'],
   [/.*/, /^\/support/, 'support.view', 'support.reply'],
-  [/.*/, /^\/(banners|reels|uploads)/, 'content.view', 'content.manage'],
+  [/.*/, /^\/(banners|reels|uploads|shop-page)/, 'content.view', 'content.manage'],
   [/.*/, /^\/(jobs|job-registration)/, 'jobs.view', 'jobs.manage'],
 ];
 

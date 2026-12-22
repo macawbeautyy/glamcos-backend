@@ -26,6 +26,8 @@ const ApiResponse = require('../utils/ApiResponse');
 const asyncHandler = require('../utils/asyncHandler');
 const { firestoreSet, firestoreIncrement, firestoreAdd } = require('../config/firebase');
 const { Notif } = require('../services/notifications');
+const { nowIST } = require('../services/salonSlots');
+const { parseTime } = require('../services/bookingAvailability');
 
 const AuditLog  = require('../models/AuditLog');
 
@@ -170,7 +172,27 @@ const getMyProviderProfile = asyncHandler(async (req, res) => {
     return ApiResponse.success(res, { data: null, message: 'No application found' });
   }
 
-  return ApiResponse.success(res, { data: provider, message: 'Provider profile' });
+  // Counted from the bookings themselves; the stored counters are not kept up.
+  const [totalBookings, completedCount] = await Promise.all([
+    Booking.countDocuments({ provider: provider._id, status: { $ne: 'cancelled' } }),
+    Booking.countDocuments({ provider: provider._id, status: 'completed' }),
+  ]);
+  return ApiResponse.success(res, { data: { ...provider.toObject(), totalBookings, completedCount }, message: 'Provider profile' });
+});
+
+// ── Provider: Edit the public profile ────────────────────────────────────────
+
+const updateMyProviderProfile = asyncHandler(async (req, res) => {
+  const limits = { displayName: 60, bio: 500, city: 60 };
+  const set = {};
+  for (const [field, max] of Object.entries(limits)) {
+    if (typeof req.body[field] === 'string') set[field] = req.body[field].trim().slice(0, max);
+  }
+  if (set.displayName === '') throw ApiError.badRequest('Please enter your name.');
+  const provider = await Provider.findOneAndUpdate({ user: req.user.id }, { $set: set }, { new: true })
+    .select('displayName bio city').lean();
+  if (!provider) throw ApiError.notFound('Provider not found');
+  return ApiResponse.success(res, { data: provider, message: 'Profile updated' });
 });
 
 // ── Provider: Toggle availability ────────────────────────────────────────────
@@ -232,11 +254,15 @@ const getProviderDashboard = asyncHandler(async (req, res) => {
     });
   }
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  // Today in India: appointments on today's date, and money from jobs finished today.
+  const todayDate = nowIST().date;
+  const dayStart = new Date(`${todayDate}T00:00:00+05:30`);
 
   const [todayBookings, pendingBookings, allTime] = await Promise.allSettled([
-    Booking.find({ provider: provider._id, createdAt: { $gte: today } })
+    Booking.find({
+      provider: provider._id,
+      $or: [{ date: todayDate, status: { $ne: 'cancelled' } }, { status: 'completed', completedAt: { $gte: dayStart } }],
+    })
       .populate('user', 'firstName lastName')
       .populate('service', 'name price')
       .select('+money')
@@ -253,9 +279,9 @@ const getProviderDashboard = asyncHandler(async (req, res) => {
   const earningOf = (b) => (b.money?.partnerEarningPaise != null ? b.money.partnerEarningPaise / 100 : (b.amount || 0));
   const todayRaw     = todayBookings.status === 'fulfilled' ? todayBookings.value : [];
   const todayRevenue = Math.round(todayRaw
-    .filter(b => b.status === 'completed')
+    .filter(b => b.status === 'completed' && (!b.completedAt || b.completedAt >= dayStart))
     .reduce((sum, b) => sum + earningOf(b), 0) * 100) / 100;
-  const todayData = todayRaw.map(({ money: m, completionCode, ...b }) => ({ ...b, yourEarning: earningOf({ money: m, amount: b.amount }) }));
+  const todayData = todayRaw.filter((b) => b.date === todayDate).sort((a, b) => parseTime(a.time) - parseTime(b.time)).map(({ money: m, completionCode, ...b }) => ({ ...b, yourEarning: earningOf({ money: m, amount: b.amount }) }));
 
   return ApiResponse.success(res, {
     data: {
@@ -302,12 +328,14 @@ const getProviderEarnings = asyncHandler(async (req, res) => {
   const earningOf = (b) => (b.money?.partnerEarningPaise != null ? b.money.partnerEarningPaise / 100 : (b.amount || 0));
   const byDay = {};
   bookings.forEach((b) => {
-    const day = new Date(b.completedAt || b.createdAt).toISOString().slice(0, 10);
-    byDay[day] = (byDay[day] || 0) + earningOf(b);
+    const day = nowIST(new Date(b.completedAt || b.createdAt)).date;
+    byDay[day] = byDay[day] || { revenue: 0, bookings: 0 };
+    byDay[day].revenue += earningOf(b);
+    byDay[day].bookings += 1;
   });
 
   const round = (n) => Math.round(n * 100) / 100;
-  const chartData    = Object.entries(byDay).sort(([a], [b]) => a.localeCompare(b)).map(([date, revenue]) => ({ date, revenue: round(revenue) }));
+  const chartData    = Object.entries(byDay).sort(([a], [b]) => a.localeCompare(b)).map(([date, d]) => ({ date, revenue: round(d.revenue), bookings: d.bookings }));
   const totalRevenue = round(bookings.reduce((s, b) => s + earningOf(b), 0));
 
   return ApiResponse.success(res, {
@@ -527,7 +555,7 @@ const acknowledgeProviderWelcome = asyncHandler(async (req, res) => {
 const updateServicesOffered = asyncHandler(async (req, res) => {
   const { servicesOffered } = req.body;
   if (!Array.isArray(servicesOffered)) {
-    throw new ApiError(400, 'servicesOffered must be an array of service IDs');
+    throw new ApiError('servicesOffered must be an array of treatment IDs', 400);
   }
 
   const provider = await Provider.findOneAndUpdate(
@@ -536,11 +564,11 @@ const updateServicesOffered = asyncHandler(async (req, res) => {
     { new: true }
   ).populate('servicesOffered', 'name price thumbnail');
 
-  if (!provider) throw new ApiError(404, 'Provider profile not found');
+  if (!provider) throw new ApiError('Provider profile not found', 404);
 
   return ApiResponse.success(res, {
     data: provider.servicesOffered,
-    message: 'Services updated successfully',
+    message: 'Treatments updated successfully',
   });
 });
 
@@ -572,7 +600,7 @@ const getProviderReviews = asyncHandler(async (req, res) => {
     rating:      b.review.rating,
     review:      b.review.comment || '',
     user:        b.user  || { firstName: 'Anonymous', lastName: '' },
-    serviceName: b.service?.name || 'Service',
+    serviceName: b.service?.name || 'Treatment',
     createdAt:   b.review.createdAt || b.updatedAt,
   }));
 
@@ -673,13 +701,13 @@ const assignProviderServiceAreas = asyncHandler(async (req, res) => {
   const requestedIds = req.body?.serviceAreaIds;
   if (!Array.isArray(requestedIds) || requestedIds.length > 100 ||
       requestedIds.some((id) => !/^[a-f\d]{24}$/i.test(String(id)))) {
-    throw ApiError.badRequest('serviceAreaIds must be an array of valid service-area IDs.');
+    throw ApiError.badRequest('serviceAreaIds must be an array of valid area IDs.');
   }
   const serviceAreaIds = [...new Set(requestedIds.map((id) => String(id)))];
   const areas = await ServiceArea.find({ _id: { $in: serviceAreaIds }, isActive: true })
     .select('_id').lean();
   if (areas.length !== serviceAreaIds.length) {
-    throw ApiError.badRequest('All assigned service areas must exist and be active.');
+    throw ApiError.badRequest('All assigned areas must exist and be active.');
   }
 
   const provider = await Provider.findById(req.params.id);
@@ -689,7 +717,7 @@ const assignProviderServiceAreas = asyncHandler(async (req, res) => {
   await provider.populate('serviceAreas', 'name isActive');
   return ApiResponse.success(res, {
     data: provider,
-    message: 'Provider service areas updated',
+    message: 'Provider areas updated',
   });
 });
 
@@ -698,6 +726,7 @@ module.exports = {
   submitKYC,
   submitBankDetails,
   getMyProviderProfile,
+  updateMyProviderProfile,
   updateAvailability,
   updateWorkingHours,
   updateProviderLocation,

@@ -28,6 +28,14 @@ async function doSend(audience, payload, opts = {}) {
   return result;
 }
 
+/** Adds the picture and the web page a message opens. Only https links are sent to phones. */
+function withLinks(payload, { imageUrl, url } = {}) {
+  const https = (v) => /^https:\/\//i.test(String(v || ''));
+  if (imageUrl && !https(imageUrl)) throw ApiError.badRequest('The picture link must start with https://');
+  if (url && !https(url)) throw ApiError.badRequest('The web address must start with https://');
+  return { ...payload, ...(imageUrl && { imageUrl }), ...(url && { data: { ...payload.data, url } }) };
+}
+
 async function logSend(data) {
   try { return await NotificationLog.create(data); } catch { return null; }
 }
@@ -36,8 +44,8 @@ async function logSend(data) {
 const sendToSingleUser = asyncHandler(async (req, res) => {
   const { userId, title, body, screen, channel, imageUrl } = req.body;
   if (!userId || !title || !body) throw ApiError.badRequest('userId, title and body are required');
-  const payload = { title, body, data: { screen: screen||'Home' }, channel: channel||CH.DEFAULT, ...(imageUrl&&{imageUrl}) };
-  const result  = await doSend('user', payload, { userId });
+  const payload = { title, body, data: { screen: screen||'Home' }, channel: channel||CH.DEFAULT };
+  const result  = await doSend('user', withLinks(payload, req.body), { userId });
   await logSend({ title, body, audience:'user', channel:channel||'default', screen:screen||'Home', imageUrl, sentBy:req.user.id, sentCount:result.sent||0, removed:result.removed||0, targetIds:[userId] });
   return ok(res, result, `Sent (${result.sent} tokens)`);
 });
@@ -47,7 +55,7 @@ const sendToMultipleUsers = asyncHandler(async (req, res) => {
   if (!Array.isArray(userIds)||!userIds.length||!title||!body) throw ApiError.badRequest('userIds[], title, body required');
   if (userIds.length > 1000) throw ApiError.badRequest('Max 1000 userIds per request');
   const payload = { title, body, data: { screen: screen||'Home' }, channel: channel||CH.DEFAULT };
-  const result  = await doSend('users', payload, { userIds });
+  const result  = await doSend('users', withLinks(payload, req.body), { userIds });
   await logSend({ title, body, audience:'users', channel:channel||'default', screen:screen||'Home', imageUrl, sentBy:req.user.id, sentCount:result.sent||0, removed:result.removed||0, targetIds:userIds });
   return ok(res, result, `Sent (${result.sent} tokens)`);
 });
@@ -59,7 +67,7 @@ const broadcast = asyncHandler(async (req, res) => {
   if (role) filter.role = role;
   if (city) filter['location.city'] = { $regex: new RegExp(`^${city}$`,'i') };
   const payload = { title, body, data: { screen: screen||'Home' }, channel: channel||CH.PROMOTIONS };
-  const result  = await doSend('all', payload, { filter });
+  const result  = await doSend('all', withLinks(payload, req.body), { filter });
   await logSend({ title, body, audience:'all', channel:channel||'promotions', screen:screen||'Home', imageUrl, sentBy:req.user.id, sentCount:result.sent||0, removed:result.removed||0, city });
   return ok(res, result, `Broadcast sent (${result.sent} tokens)`);
 });
@@ -68,7 +76,7 @@ const notifyProviders = asyncHandler(async (req, res) => {
   const { title, body, screen, imageUrl } = req.body;
   if (!title||!body) throw ApiError.badRequest('title and body are required');
   const payload = { title, body, data: { screen: screen||'ProviderDashboard' }, channel: CH.PROVIDER };
-  const result  = await doSend('providers', payload);
+  const result  = await doSend('providers', withLinks(payload, req.body));
   await logSend({ title, body, audience:'providers', channel:'provider', screen:screen||'ProviderDashboard', imageUrl, sentBy:req.user.id, sentCount:result.sent||0, removed:result.removed||0 });
   return ok(res, result, `Provider notification sent (${result.sent} tokens)`);
 });
@@ -77,7 +85,7 @@ const notifyByCity = asyncHandler(async (req, res) => {
   const { city, title, body, screen, imageUrl } = req.body;
   if (!city||!title||!body) throw ApiError.badRequest('city, title, body required');
   const payload = { title, body, data: { screen: screen||'Home' }, channel: CH.PROMOTIONS };
-  const result  = await doSend('city', payload, { city });
+  const result  = await doSend('city', withLinks(payload, req.body), { city });
   await logSend({ title, body, audience:'city', channel:'promotions', screen:screen||'Home', imageUrl, sentBy:req.user.id, sentCount:result.sent||0, removed:result.removed||0, city });
   return ok(res, result, `City notification sent to ${city}`);
 });
@@ -87,7 +95,7 @@ const notifyInactive = asyncHandler(async (req, res) => {
   if (!title||!body) throw ApiError.badRequest('title and body are required');
   if (daysSince<1||daysSince>365) throw ApiError.badRequest('daysSince must be 1–365');
   const payload = { title, body, data: { screen: screen||'Home' }, channel: CH.PROMOTIONS };
-  const result  = await doSend('inactive', payload, { daysSince: Number(daysSince) });
+  const result  = await doSend('inactive', withLinks(payload, req.body), { daysSince: Number(daysSince) });
   await logSend({ title, body, audience:'inactive', channel:'promotions', screen:screen||'Home', imageUrl, sentBy:req.user.id, sentCount:result.sent||0, removed:result.removed||0, daysSince });
   return ok(res, result, `Re-engagement sent (${result.sent} tokens)`);
 });
@@ -176,12 +184,13 @@ const trackOpen = asyncHandler(async (req, res) => {
 
 // ── SCHEDULED NOTIFICATIONS ───────────────────────────────────────────────────
 const scheduleNotification = asyncHandler(async (req, res) => {
-  const { title, body, screen, channel, imageUrl, audience, city, daysSince, targetIds, scheduledAt, timezone } = req.body;
+  const { title, body, screen, channel, imageUrl, audience, city, daysSince, targetIds, scheduledAt, timezone, url } = req.body;
   if (!title||!body||!audience||!scheduledAt) throw ApiError.badRequest('title, body, audience, scheduledAt required');
   const at = new Date(scheduledAt);
   if (at <= new Date()) throw ApiError.badRequest('scheduledAt must be in the future');
+  withLinks({}, { imageUrl, url });
   const sn = await ScheduledNotification.create({
-    title, body, screen:screen||'Home', channel:channel||'default', imageUrl,
+    title, body, url, screen:screen||'Home', channel:channel||'default', imageUrl,
     audience, city, daysSince, targetIds,
     scheduledAt: at, timezone: timezone||'Asia/Kolkata',
     createdBy: req.user.id,

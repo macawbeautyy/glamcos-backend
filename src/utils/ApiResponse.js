@@ -28,13 +28,14 @@ class ApiResponse {
     return ApiResponse.success(res, { data, message, statusCode: 201 });
   }
 
-  static paginated(res, { data, page, limit, total, message = 'Success' }) {
+  static paginated(res, { data, page, limit, total, extra, message = 'Success' }) {
     const totalPages = Math.ceil(total / limit);
     return res.status(200).json({
       success: true, status: 200, message, data,
       meta: {
         pagination: { page, limit, total, totalPages,
           hasNextPage: page < totalPages, hasPrevPage: page > 1 },
+        ...extra,
       },
     });
   }

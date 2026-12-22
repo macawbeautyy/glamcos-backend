@@ -17,6 +17,7 @@ const ApiError = require('./ApiError');
  *   CLOUDINARY_CLOUD_NAME + CLOUDINARY_API_KEY + CLOUDINARY_API_SECRET (signed)
  *
  * resourceType: 'image' | 'video' | 'raw' (raw = PDFs/documents)
+ * buffer may also be a web address: Cloudinary then fetches the file itself.
  * Returns the secure CDN URL.
  */
 async function uploadToCloudinary(buffer, originalName, userId, resourceType = 'image', folder = null) {
@@ -35,7 +36,8 @@ async function uploadToCloudinary(buffer, originalName, userId, resourceType = '
   const uploadFolder = folder || `uploads/${userId}`;
 
   const form = new FormData();
-  form.append('file', buffer, { filename: `${resourceType}_${userId}_${Date.now()}${ext}`, contentType });
+  if (typeof buffer === 'string') form.append('file', buffer);
+  else form.append('file', buffer, { filename: `${resourceType}_${userId}_${Date.now()}${ext}`, contentType });
   form.append('resource_type', resourceType);
   form.append('folder', uploadFolder);
 

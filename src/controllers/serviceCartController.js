@@ -36,23 +36,23 @@ async function validateService(serviceId, genderInput, cityInput) {
   const service = await Service.findById(serviceId);
   if (!service || service.status !== 'active' || service.isActive === false ||
       service.isAvailable === false || service.isPublished === false) {
-    throw ApiError.badRequest('This service is not currently available');
+    throw ApiError.badRequest('This treatment is not currently available');
   }
   if (!['on_site', 'flexible'].includes(service.serviceArea)) {
-    throw ApiError.badRequest('This service is not available at home');
+    throw ApiError.badRequest('This treatment is not available at home');
   }
 
   const gender = normalizeGender(genderInput);
   if (service.genderEligibility !== 'both' && service.genderEligibility !== gender) {
-    throw ApiError.badRequest('This service is not available for the selected gender');
+    throw ApiError.badRequest('This treatment is not available for the selected gender');
   }
 
   const city = String(cityInput || '').trim().slice(0, 80);
   const cities = (service.availableCities || []).map((item) => String(item).toLowerCase());
   if (cities.length && (!city || !cities.includes(city.toLowerCase()))) {
     throw ApiError.badRequest(city
-      ? 'This service is not available in the selected city'
-      : 'Select a city to check service availability');
+      ? 'This treatment is not available in the selected city'
+      : 'Select a city to check availability');
   }
   return { service, city, gender };
 }
@@ -60,7 +60,7 @@ async function validateService(serviceId, genderInput, cityInput) {
 exports.getServiceCart = asyncHandler(async (req, res) => {
   await getOrCreateCart(req.user._id);
   const cart = await populatedCart(req.user._id);
-  return ApiResponse.success(res, { data: cart, message: 'Service cart fetched' });
+  return ApiResponse.success(res, { data: cart, message: 'Cart fetched' });
 });
 
 exports.addServiceItem = asyncHandler(async (req, res) => {
@@ -80,7 +80,7 @@ exports.addServiceItem = asyncHandler(async (req, res) => {
 
   if (existing) {
     if (existing.quantity + qty > MAX_QUANTITY) {
-      throw ApiError.badRequest(`A service can have at most ${MAX_QUANTITY} sessions in the cart`);
+      throw ApiError.badRequest(`A treatment can have at most ${MAX_QUANTITY} sessions in the cart`);
     }
     existing.quantity += qty;
     existing.unitPrice = service.price;
@@ -97,7 +97,7 @@ exports.addServiceItem = asyncHandler(async (req, res) => {
   await cart.save();
   return ApiResponse.success(res, {
     data: await populatedCart(req.user._id),
-    message: existing ? 'Service quantity updated in cart' : 'Service added to cart',
+    message: existing ? 'Treatment quantity updated in cart' : 'Treatment added to cart',
   });
 });
 
@@ -107,9 +107,9 @@ exports.updateServiceItem = asyncHandler(async (req, res) => {
     throw ApiError.badRequest(`quantity must be between 1 and ${MAX_QUANTITY}`);
   }
   const cart = await ServiceCart.findOne({ user: req.user._id });
-  if (!cart) throw ApiError.notFound('Service cart not found');
+  if (!cart) throw ApiError.notFound('Cart not found');
   const item = cart.items.id(req.params.itemId);
-  if (!item) throw ApiError.notFound('Service cart item not found');
+  if (!item) throw ApiError.notFound('Cart item not found');
 
   const { service } = await validateService(item.service, item.gender, item.city);
   item.quantity = quantity;
@@ -117,20 +117,20 @@ exports.updateServiceItem = asyncHandler(async (req, res) => {
   await cart.save();
   return ApiResponse.success(res, {
     data: await populatedCart(req.user._id),
-    message: 'Service cart updated',
+    message: 'Cart updated',
   });
 });
 
 exports.removeServiceItem = asyncHandler(async (req, res) => {
   const cart = await ServiceCart.findOne({ user: req.user._id });
-  if (!cart) throw ApiError.notFound('Service cart not found');
+  if (!cart) throw ApiError.notFound('Cart not found');
   const item = cart.items.id(req.params.itemId);
-  if (!item) throw ApiError.notFound('Service cart item not found');
+  if (!item) throw ApiError.notFound('Cart item not found');
   item.deleteOne();
   await cart.save();
   return ApiResponse.success(res, {
     data: await populatedCart(req.user._id),
-    message: 'Service removed from cart',
+    message: 'Treatment removed from cart',
   });
 });
 
@@ -138,5 +138,5 @@ exports.clearServiceCart = asyncHandler(async (req, res) => {
   const cart = await getOrCreateCart(req.user._id);
   cart.items = [];
   await cart.save();
-  return ApiResponse.success(res, { data: cart, message: 'Service cart cleared' });
+  return ApiResponse.success(res, { data: cart, message: 'Cart cleared' });
 });

@@ -58,6 +58,21 @@ const BookingSchema = new mongoose.Schema({
   razorpayPaymentId: { type: String },
   razorpaySignature: { type: String },
   cancelReason: { type: String },
+  acceptedAt:  { type: Date },  // the professional took the booking
+  onTheWayAt:  { type: Date },  // the professional set off (home visits)
+  // Fee for cancelling after the professional set off (services/bookingCancel.js).
+  cancellationFeePaise: { type: Number, default: 0 },
+  cancellationFeeBy:    { type: String, enum: ['customer', 'partner', null], default: null },
+  refundAmountPaise:    { type: Number },
+  // Fee from an earlier cancelled booking, included in this booking's amount.
+  previousFeePaise:     { type: Number, default: 0 },
+  previousFeeReturned:  { type: Boolean, default: false }, // cancelled unpaid: owed again
+  // Professionals who accepted, then cancelled; the booking went back to finding another.
+  partnerCancels: {
+    type: [{ provider: { type: mongoose.Schema.Types.ObjectId, ref: 'Provider' }, feePaise: Number, reason: String, at: Date, _id: false }],
+    default: [],
+    select: false,
+  },
   cancelledBy: { type: String, enum: ['customer', 'partner', 'admin', 'system', null], default: null },
 
   // Online-payment bookings are not sent to partners until paid.
@@ -81,6 +96,10 @@ const BookingSchema = new mongoose.Schema({
   // Customer gives this to the partner to finish the job (when switched on).
   completionCode: { type: String, select: false },
   completionCodeAttempts: { type: Number, default: 0, select: false },
+  // Set when the professional starts the service (after entering the code);
+  // both apps count down serviceMinutes from this moment.
+  serviceStartedAt: { type: Date },
+  serviceMinutes: { type: Number, min: 0 },
   completedAt: { type: Date },
   refundStatus: { type: String, enum: ['none', 'pending', 'refunded'], default: 'none' },
   refundReference: { type: String },

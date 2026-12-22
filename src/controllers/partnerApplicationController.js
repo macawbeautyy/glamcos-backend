@@ -482,7 +482,7 @@ async function buildSectionUpdate(section, data = {}) {
       break;
     }
     case 'services': {
-      set.services = await assertIds(Service, data.services || [], 'Services', { status: 'active', isActive: true });
+      set.services = await assertIds(Service, data.services || [], 'Treatments', { status: 'active', isActive: true });
       break;
     }
     case 'location': {
@@ -502,11 +502,11 @@ async function buildSectionUpdate(section, data = {}) {
         set['location.longitude'] = lng;
       }
       if (data.serviceAreas !== undefined) {
-        set['location.serviceAreas'] = await assertIds(ServiceArea, data.serviceAreas, 'Service areas', { isActive: true });
+        set['location.serviceAreas'] = await assertIds(ServiceArea, data.serviceAreas, 'Areas', { isActive: true });
       }
       if (data.radiusKm !== undefined) {
         const r = Number(data.radiusKm);
-        if (!Number.isFinite(r) || r < 1 || r > 50) throw ApiError.badRequest('Service radius must be 1 to 50 km.');
+        if (!Number.isFinite(r) || r < 1 || r > 50) throw ApiError.badRequest('Travel radius must be 1 to 50 km.');
         set['location.radiusKm'] = r;
       }
       break;

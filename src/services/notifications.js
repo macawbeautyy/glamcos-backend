@@ -132,6 +132,7 @@ function buildMessage(token, payload) {
     channelId: payload.channel ?? CH.DEFAULT,
     priority:  payload.priority ?? 'high',
     ttl:       payload.ttl    ?? 86400,
+    ...(payload.imageUrl && { richContent: { image: payload.imageUrl } }),
   };
 }
 
@@ -209,6 +210,7 @@ async function sendToInactiveUsers(daysSince, payload) {
 
 // ── Notification templates ────────────────────────────────────────────────────
 const Notif = {
+  sendToUser,
 
   // BOOKING
   bookingReceived: (userId, { bookingId, serviceName, date, time, bookingType, userName }) =>
@@ -221,7 +223,7 @@ const Notif = {
     sendToUser(userId, { title: `Booking Cancelled`, body: `Your ${serviceName} booking was cancelled.${reason ? ` Reason: ${reason}` : ''}`, data: { screen: 'Appointments', bookingId }, channel: CH.BOOKINGS, prefKey: 'booking_alerts' }),
 
   serviceCompleted: (userId, { bookingId, serviceName }) =>
-    sendToUser(userId, { title: `Service Complete ⭐`, body: `How was your ${serviceName}? Tap to leave a review.`, data: { screen: 'Appointments', bookingId, action: 'rate' }, channel: CH.BOOKINGS, prefKey: 'booking_alerts' }),
+    sendToUser(userId, { title: `Appointment complete ⭐`, body: `How was your ${serviceName}? Tap to leave a review.`, data: { screen: 'Appointments', bookingId, action: 'rate' }, channel: CH.BOOKINGS, prefKey: 'booking_alerts' }),
 
   providerOnTheWay: (userId, { bookingId, providerName, eta }) =>
     sendToUser(userId, { title: `${providerName || 'Your provider'} is on the way! 🚗`, body: `ETA: ${eta || 'soon'}. Please get ready!`, data: { screen: 'Tracking', bookingId }, channel: CH.BOOKINGS, priority: 'high', prefKey: 'booking_alerts' }),
@@ -244,7 +246,7 @@ const Notif = {
     sendToUser(userId, { title: `Order Shipped 🚚`, body: `Order #${orderNumber} is on its way!${trackingId ? ` Tracking: ${trackingId}` : ''}`, data: { screen: 'OrderDetail', orderId }, channel: CH.ORDERS, prefKey: 'order_alerts' }),
 
   orderDelivered: (userId, { orderId, orderNumber }) =>
-    sendToUser(userId, { title: `Order Delivered ✅`, body: `Order #${orderNumber} delivered! Enjoy your products.`, data: { screen: 'OrderDetail', orderId }, channel: CH.ORDERS, prefKey: 'order_alerts' }),
+    sendToUser(userId, { title: `Order delivered`, body: `Order #${orderNumber} has arrived. Tap to rate your products.`, data: { screen: 'OrderDetail', orderId }, channel: CH.ORDERS, prefKey: 'order_alerts' }),
 
   orderCancelled: (userId, { orderId, orderNumber }) =>
     sendToUser(userId, { title: `Order Cancelled`, body: `Order #${orderNumber} cancelled. Refund will be processed shortly.`, data: { screen: 'OrderDetail', orderId }, channel: CH.ORDERS, prefKey: 'order_alerts' }),
@@ -326,7 +328,7 @@ const Notif = {
 
   // RE-ENGAGEMENT
   inactiveReminder: (userId, { userName }) =>
-    sendToUser(userId, { title: `We miss you, ${userName || 'there'}! 💆`, body: `Discover new beauty services and trending reels.`, data: { screen: 'Home' }, channel: CH.PROMOTIONS, prefKey: 'reminders' }),
+    sendToUser(userId, { title: `We miss you, ${userName || 'there'}! 💆`, body: `Discover new beauty treatments and trending reels.`, data: { screen: 'Home' }, channel: CH.PROMOTIONS, prefKey: 'reminders' }),
 
   abandonedBookingReminder: (userId, { serviceName }) =>
     sendToUser(userId, { title: `Complete your booking 💄`, body: `Your ${serviceName} booking is waiting. Slots fill up fast!`, data: { screen: 'Home' }, channel: CH.BOOKINGS, prefKey: 'reminders' }),

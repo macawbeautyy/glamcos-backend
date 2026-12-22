@@ -16,7 +16,7 @@ const parsePoint = (lat, lng) => {
   try {
     return parseCoordinates(lat, lng);
   } catch (_) {
-    throw ApiError.badRequest('Pin your exact location on the map to check service availability.');
+    throw ApiError.badRequest('Pin your exact location on the map to check availability.');
   }
 };
 
@@ -33,7 +33,7 @@ const validateZone = (name, boundary) => {
 
 exports.listActive = asyncHandler(async (_req, res) => {
   const areas = await ServiceArea.find({ isActive: true }).select('_id name').sort({ name: 1 }).lean();
-  return ApiResponse.success(res, { data: areas, message: 'Active service areas' });
+  return ApiResponse.success(res, { data: areas, message: 'Active areas' });
 });
 
 exports.checkCoverage = asyncHandler(async (req, res) => {
@@ -52,13 +52,13 @@ exports.checkCoverage = asyncHandler(async (req, res) => {
       coverageEnabled: true,
       zones: areas.map(({ _id, name }) => ({ _id, name })),
     },
-    message: areas.length ? 'Service is available at this location' : 'This location is outside our current service area',
+    message: areas.length ? 'We are available at this location' : 'This location is outside the area we cover',
   });
 });
 
 exports.adminList = asyncHandler(async (_req, res) => {
   const areas = await ServiceArea.find().sort({ createdAt: -1 }).lean();
-  return ApiResponse.success(res, { data: areas, message: 'Service areas fetched' });
+  return ApiResponse.success(res, { data: areas, message: 'Areas fetched' });
 });
 
 exports.getConfig = asyncHandler(async (_req, res) => {
@@ -89,12 +89,12 @@ exports.updateConfig = asyncHandler(async (req, res) => {
 exports.create = asyncHandler(async (req, res) => {
   const name = validateZone(req.body?.name, req.body?.boundary);
   const area = await ServiceArea.create({ name, boundary: req.body.boundary, isActive: false });
-  return ApiResponse.created(res, { data: area, message: 'Draft service area created' });
+  return ApiResponse.created(res, { data: area, message: 'Draft area created' });
 });
 
 exports.update = asyncHandler(async (req, res) => {
   const area = await ServiceArea.findById(req.params.id);
-  if (!area) throw ApiError.notFound('Service area not found');
+  if (!area) throw ApiError.notFound('Area not found');
 
   const name = validateZone(req.body?.name, req.body?.boundary);
   area.name = name;
@@ -103,7 +103,7 @@ exports.update = asyncHandler(async (req, res) => {
 
   return ApiResponse.success(res, {
     data: area,
-    message: 'Service area updated',
+    message: 'Area updated',
   });
 });
 
@@ -112,7 +112,7 @@ exports.setActive = asyncHandler(async (req, res) => {
     throw ApiError.badRequest('isActive must be true or false.');
   }
   const area = await ServiceArea.findById(req.params.id);
-  if (!area) throw ApiError.notFound('Service area not found');
+  if (!area) throw ApiError.notFound('Area not found');
   if (req.body.isActive && !isValidPolygon(area.boundary)) {
     throw ApiError.badRequest('Draw and save a valid boundary before activating this zone.');
   }
@@ -140,17 +140,17 @@ exports.setActive = asyncHandler(async (req, res) => {
     }
     if (rollbackErrors.length) {
       throw new Error(
-        `Service-area update failed (${error.message}); rollback also failed (${rollbackErrors.map((failure) => failure.message).join('; ')}).`
+        `Area update failed (${error.message}); rollback also failed (${rollbackErrors.map((failure) => failure.message).join('; ')}).`
       );
     }
     throw error;
   }
-  return ApiResponse.success(res, { data: area, message: area.isActive ? 'Service area activated' : 'Service area deactivated' });
+  return ApiResponse.success(res, { data: area, message: area.isActive ? 'Area activated' : 'Area deactivated' });
 });
 
 exports.remove = asyncHandler(async (req, res) => {
   const area = await ServiceArea.findById(req.params.id);
-  if (!area) throw ApiError.notFound('Service area not found');
+  if (!area) throw ApiError.notFound('Area not found');
   const previousCoverageEnabled = await isCoverageEnabled();
   const otherActiveArea = area.isActive && await ServiceArea.exists({
     _id: { $ne: area._id },
@@ -160,14 +160,14 @@ exports.remove = asyncHandler(async (req, res) => {
   if (removingLastActiveArea && previousCoverageEnabled) await setCoverageEnabled(false);
   try {
     const deletedArea = await ServiceArea.findByIdAndDelete(req.params.id);
-    if (!deletedArea) throw ApiError.notFound('Service area not found');
+    if (!deletedArea) throw ApiError.notFound('Area not found');
   } catch (error) {
     if (removingLastActiveArea && previousCoverageEnabled) {
       try {
         await setCoverageEnabled(true);
       } catch (rollbackError) {
         throw new Error(
-          `Service-area deletion failed (${error.message}); coverage rollback also failed (${rollbackError.message}).`
+          `Area deletion failed (${error.message}); coverage rollback also failed (${rollbackError.message}).`
         );
       }
     }
@@ -175,7 +175,7 @@ exports.remove = asyncHandler(async (req, res) => {
   }
   if (!removingLastActiveArea) await disableCoverageIfNoActiveAreas();
   await Provider.updateMany({ serviceAreas: area._id }, { $pull: { serviceAreas: area._id } });
-  return ApiResponse.success(res, { data: null, message: 'Service area deleted' });
+  return ApiResponse.success(res, { data: null, message: 'Area deleted' });
 });
 
 exports.parsePoint = parsePoint;

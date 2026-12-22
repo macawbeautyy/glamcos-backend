@@ -66,7 +66,7 @@ const getServices = asyncHandler(async (req, res) => {
     page,
     limit,
     total,
-    message: 'Services fetched successfully',
+    message: 'Treatments fetched successfully',
   });
 });
 
@@ -98,7 +98,7 @@ const getMyServices = asyncHandler(async (req, res) => {
     page,
     limit,
     total,
-    message: 'Your services fetched successfully',
+    message: 'Your treatments fetched successfully',
   });
 });
 
@@ -122,7 +122,7 @@ const getService = asyncHandler(async (req, res) => {
     .populate('provider', 'firstName lastName avatar phone providerProfile');
 
   if (!service) {
-    throw ApiError.notFound('Service not found');
+    throw ApiError.notFound('Treatment not found');
   }
 
   // Non-active services visible only to owner or admin
@@ -135,7 +135,7 @@ const getService = asyncHandler(async (req, res) => {
     const isOwner = req.user && req.user.id === service.provider._id.toString();
     const isAdmin = req.user && ['admin', 'superadmin'].includes(req.user.role);
     if (!isOwner && !isAdmin) {
-      throw ApiError.notFound('Service not found');
+      throw ApiError.notFound('Treatment not found');
     }
   }
 
@@ -150,7 +150,7 @@ const getService = asyncHandler(async (req, res) => {
 
   return ApiResponse.success(res, {
     data: serviceData,
-    message: 'Service fetched successfully',
+    message: 'Treatment fetched successfully',
   });
 });
 
@@ -195,7 +195,7 @@ const createService = asyncHandler(async (req, res) => {
 
   return ApiResponse.created(res, {
     data: service,
-    message: 'Service created and submitted for approval',
+    message: 'Treatment created and submitted for approval',
   });
 });
 
@@ -207,11 +207,11 @@ const createService = asyncHandler(async (req, res) => {
 const updateService = asyncHandler(async (req, res) => {
   let service = await Service.findById(req.params.id);
 
-  if (!service) throw ApiError.notFound('Service not found');
+  if (!service) throw ApiError.notFound('Treatment not found');
 
   // Only owner can update (admins use approve/reject)
   if (service.provider.toString() !== req.user.id) {
-    throw ApiError.forbidden('You can only update your own services');
+    throw ApiError.forbidden('You can only update your own treatments');
   }
 
   const allowedFields = [
@@ -247,7 +247,7 @@ const updateService = asyncHandler(async (req, res) => {
 
   return ApiResponse.success(res, {
     data: service,
-    message: 'Service updated successfully',
+    message: 'Treatment updated successfully',
   });
 });
 
@@ -259,13 +259,13 @@ const updateService = asyncHandler(async (req, res) => {
 const deleteService = asyncHandler(async (req, res) => {
   const service = await Service.findById(req.params.id);
 
-  if (!service) throw ApiError.notFound('Service not found');
+  if (!service) throw ApiError.notFound('Treatment not found');
 
   const isOwner = service.provider.toString() === req.user.id;
   const isAdmin = ['admin', 'superadmin'].includes(req.user.role);
 
   if (!isOwner && !isAdmin) {
-    throw ApiError.forbidden('You can only delete your own services');
+    throw ApiError.forbidden('You can only delete your own treatments');
   }
 
   // Soft delete if has bookings, hard delete otherwise
@@ -276,7 +276,7 @@ const deleteService = asyncHandler(async (req, res) => {
 
     return ApiResponse.success(res, {
       data: null,
-      message: 'Service archived (has booking history)',
+      message: 'Treatment archived (has booking history)',
     });
   }
 
@@ -284,7 +284,7 @@ const deleteService = asyncHandler(async (req, res) => {
 
   return ApiResponse.success(res, {
     data: null,
-    message: 'Service deleted successfully',
+    message: 'Treatment deleted successfully',
   });
 });
 

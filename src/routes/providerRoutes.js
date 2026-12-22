@@ -6,6 +6,7 @@ const {
   submitKYC,
   submitBankDetails,
   getMyProviderProfile,
+  updateMyProviderProfile,
   updateAvailability,
   updateWorkingHours,
   updateProviderLocation,
@@ -46,6 +47,7 @@ router.post('/apply',              protect, applyAsProvider);
 router.post('/kyc',                protect, submitKYC);
 router.post('/bank',               protect, submitBankDetails);
 router.get('/me',                  protect, getMyProviderProfile);
+router.put('/me',                  protect, requireProvider, updateMyProviderProfile);
 router.put('/availability',        protect, requireProvider, updateAvailability);
 router.put('/working-hours',       protect, requireProvider, updateWorkingHours);
 router.put('/location',            protect, requireProvider, updateProviderLocation);

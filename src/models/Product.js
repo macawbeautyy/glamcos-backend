@@ -19,7 +19,7 @@ const ProductSchema = new mongoose.Schema(
       type: String,
       required: [true, 'Product description is required'],
       trim: true,
-      maxlength: [3000, 'Description cannot exceed 3000 characters'],
+      maxlength: [10000, 'Description cannot exceed 10000 characters'],
     },
     shortDescription: {
       type: String,
@@ -32,6 +32,12 @@ const ProductSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Category',
       required: [true, 'Category is required'],
+      index: true,
+    },
+    // Other Shop categories this product also shows in (Hair Care, and also Shampoo).
+    moreCategories: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Category' }],
+      default: [],
       index: true,
     },
     seller: {
@@ -85,6 +91,8 @@ const ProductSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    // The product's number on the website it was imported from, e.g. "woo:123".
+    externalId: { type: String, trim: true, index: true, sparse: true },
     bulkPricing: [{
       minQty: { type: Number, required: true, min: 1 },
       maxQty: { type: Number, default: null },
@@ -136,6 +144,15 @@ const ProductSchema = new mongoose.Schema(
         value: { type: String, trim: true },
       },
     ],
+
+    // ---- Product page (edited in the Admin Panel) ----
+    keyIngredients: { type: [{ _id: false, name: String, text: String, image: String }], default: [] },
+    steps:          { type: [{ _id: false, text: String, image: String }], default: [] },
+    faqs:           { type: [{ _id: false, question: String, answer: String }], default: [] },
+    aboutImage:     { type: String, default: '' },
+    video:          { type: String, default: '' },
+    // The same product in other sizes. Each size is its own product with its own price and stock.
+    otherSizes:     { type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Product' }], default: [] },
 
     // ---- Tags & Search ----
     tags: {
@@ -379,17 +396,18 @@ ProductSchema.pre('save', function (next) {
   next();
 });
 
-// ---- Post-save: Update category product count ----
+// ---- Category product count ----
+ProductSchema.statics.recountCategory = async function (category) {
+  if (!category) return;
+  const productCount = await this.countDocuments({
+    $or: [{ category }, { moreCategories: category }],
+    status: { $in: ['active', 'out_of_stock'] },
+    isActive: true,
+  });
+  await mongoose.model('Category').updateOne({ _id: category }, { productCount });
+};
 ProductSchema.post('save', async function () {
-  if (this.category) {
-    const Category = mongoose.model('Category');
-    const count = await mongoose.model('Product').countDocuments({
-      category: this.category,
-      status: { $in: ['active', 'out_of_stock'] },
-      isActive: true,
-    });
-    await Category.findByIdAndUpdate(this.category, { productCount: count });
-  }
+  for (const id of [this.category, ...(this.moreCategories || [])]) await this.constructor.recountCategory(id);
 });
 
 // ---- Statics ----

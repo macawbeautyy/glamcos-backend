@@ -95,7 +95,7 @@ test('admin dashboard overview', { skip: !MONGO && 'set ADMIN_TEST_MONGO_URI to 
     assert.equal(d.money.orders.refunded, 400);
     assert.equal(d.money.payouts.paid, 700);
     assert.equal(d.money.payouts.awaitingApproval, 150);
-    assert.ok(d.definitions.netRevenue);
+    assert.ok(d.definitions.macawShare);
     assert.equal(d.trend.length, 30);
     assert.equal(d.trend.reduce((a, x) => a + x.bookings, 0), 3);
   });

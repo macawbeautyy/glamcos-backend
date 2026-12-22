@@ -5,6 +5,9 @@ const BannerSchema = new mongoose.Schema({
   subtitle:       { type: String, trim: true, default: '' },
   tag:            { type: String, trim: true, default: '' },
   image:          { type: String, default: '' },
+  // The picture already holds its own words, so the app adds none and shows it
+  // whole behind the Shop header.
+  fullPicture:    { type: Boolean, default: false },
   color:          { type: String, default: '#EDE9FE' },
   gradientColors: { type: [String], default: [] },
   gradientAngle:  { type: Number, default: 135 },

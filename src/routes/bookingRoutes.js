@@ -25,6 +25,9 @@ router.get('/rebooking-suggestions',      protect, getRebookingSuggestions);
 router.get('/service-code',               protect, require('../controllers/bookingController').getMyServiceCode);
 router.post('/service-code/change',       protect, require('../controllers/bookingController').changeMyServiceCode);
 router.get('/:id/track',                  protect, require('../controllers/bookingController').getBookingTracking);
+router.get('/:id/route',                  protect, require('../controllers/bookingController').getBookingRoute);
+router.get('/dues',                       protect, require('../controllers/bookingController').getMyDues);
+router.get('/:id/cancel-terms',           protect, require('../controllers/bookingController').getCancelTerms);
 router.put('/:id/cancel',                 protect, cancelBooking);
 router.post('/:id/review',                protect, submitReview);
 
@@ -35,6 +38,7 @@ router.get('/provider',              protect, requireProvider, getProviderBookin
 router.put('/:id/accept',            protect, requireProvider, acceptBooking);
 // Provider rejects/releases a booking
 router.put('/:id/reject',            protect, requireProvider, rejectBooking);
+router.put('/:id/partner-cancel',    protect, requireProvider, require('../controllers/bookingController').partnerCancelBooking);
 // Provider updates job progress (in-progress, completed)
 router.put('/:id/provider-status',   protect, requireProvider, updateProviderBookingStatus);
 

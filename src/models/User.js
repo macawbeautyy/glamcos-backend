@@ -35,6 +35,8 @@ const UserSchema = new mongoose.Schema(
     },
     // Customer's fixed 4-digit service code (see services/serviceCode.js).
     serviceCode: { type: String, select: false },
+    // Cancellation fees owed from pay-after bookings (services/bookingCancel.js).
+    cancellationDuesPaise: { type: Number, default: 0, min: 0 },
     phone: {
       type: String,
       unique: true,

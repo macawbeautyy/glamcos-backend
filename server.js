@@ -99,6 +99,9 @@ app.use(`/api/${config.apiVersion}/ai`, express.json({ limit: '12mb' }));
 app.use(`/api/${config.apiVersion}/salon-partners/my/images`, express.json({ limit: '3mb' }));
 app.use(`/api/${config.apiVersion}/salon-partners/onboarding/me/photos`, express.json({ limit: '3mb' }));
 
+// Product pages carry long descriptions, and an import sends several at once.
+app.use(`/api/${config.apiVersion}/products`, express.json({ limit: '500kb' }));
+
 // Razorpay webhook needs the raw body to check its signature (before the JSON parser).
 app.post(`/api/${config.apiVersion}/payments/razorpay/webhook`,
   express.raw({ type: 'application/json', limit: '100kb' }),

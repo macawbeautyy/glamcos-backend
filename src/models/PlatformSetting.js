@@ -53,6 +53,9 @@ const PlatformSettingSchema = new mongoose.Schema(
       requireCompletionCode:     { type: Boolean, default: false },
       unpaidOnlineCancelMinutes: { type: Number, default: 30, min: 5, max: 1440 },
       partnerReleaseCutoffHours: { type: Number, default: 2, min: 0, max: 48 },
+      // Cancelling a home visit after the professional set off (either side).
+      cancellationFeePaise:      { type: Number, default: 1000, min: 0, max: 100000 },
+      freeCancelMinutes:         { type: Number, default: 2, min: 0, max: 60 }, // instant bookings, after acceptance
     },
 
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },

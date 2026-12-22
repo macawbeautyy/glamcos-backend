@@ -34,14 +34,14 @@ exports.getAllStylists = asyncHandler(async (req, res) => {
 // GET /api/v1/stylists/:id
 exports.getStylistById = asyncHandler(async (req, res) => {
   const stylist = await Stylist.findById(req.params.id).select('-bankDetails -aadhaar -pan');
-  if (!stylist) throw new ApiError(404, 'Stylist not found');
+  if (!stylist) throw new ApiError('Stylist not found', 404);
   return res.json(new ApiResponse(200, stylist, 'Stylist fetched'));
 });
 
 // POST /api/v1/stylists/register
 exports.registerStylist = asyncHandler(async (req, res) => {
   const exists = await Stylist.findOne({ email: req.body.email });
-  if (exists) throw new ApiError(400, 'Already registered with this email');
+  if (exists) throw new ApiError('Already registered with this email', 400);
 
   const stylist = await Stylist.create({
     ...req.body,
@@ -62,7 +62,7 @@ exports.approveStylist = asyncHandler(async (req, res) => {
     { status: 'approved', rejectionReason: null },
     { new: true }
   );
-  if (!stylist) throw new ApiError(404, 'Stylist not found');
+  if (!stylist) throw new ApiError('Stylist not found', 404);
   return res.json(new ApiResponse(200, stylist, 'Stylist approved'));
 });
 
@@ -73,7 +73,7 @@ exports.rejectStylist = asyncHandler(async (req, res) => {
     { status: 'rejected', rejectionReason: req.body.reason || 'Does not meet requirements' },
     { new: true }
   );
-  if (!stylist) throw new ApiError(404, 'Stylist not found');
+  if (!stylist) throw new ApiError('Stylist not found', 404);
   return res.json(new ApiResponse(200, stylist, 'Stylist rejected'));
 });
 

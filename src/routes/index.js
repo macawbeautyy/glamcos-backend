@@ -15,6 +15,7 @@ router.use('/health',     require('./healthRoutes'));
 router.use('/bookings',   require('./bookingRoutes'));
 router.use('/stylists',   require('./stylistRoutes'));
 router.use('/banners',    require('./bannerRoutes'));
+router.use('/shop-page',  require('./shopPageRoutes'));
 
 // ── Phase 2 routes ──────────────────────────────────────────────────────────
 router.use('/providers',  require('./providerRoutes'));

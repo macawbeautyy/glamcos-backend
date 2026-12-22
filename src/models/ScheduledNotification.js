@@ -6,6 +6,7 @@ const ScheduledNotificationSchema = new mongoose.Schema({
   screen:      { type: String, default: 'Home' },
   channel:     { type: String, default: 'default' },
   imageUrl:    { type: String },
+  url:         { type: String },
   audience:    { type: String, required: true },
   city:        { type: String },
   daysSince:   { type: Number },

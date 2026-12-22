@@ -61,7 +61,7 @@ async function processBookingDispatch() {
 
       const serviceName = booking.services?.length
         ? booking.services.map((item) => item.service?.name).filter(Boolean).join(', ')
-        : booking.service?.name || 'a service';
+        : booking.service?.name || 'a treatment';
       const coordinates = booking.userLocation?.coordinates || [];
       await dispatchBooking({
         ...booking,
@@ -77,7 +77,7 @@ async function processBookingDispatch() {
         userLng: coordinates[0] ?? null,
       }, {
         startStage: booking.dispatchStage,
-        cashSharePaise: booking.paymentStatus === 'paid' ? 0 : (booking.money?.platformSharePaise || 0),
+        cashSharePaise: booking.paymentStatus === 'paid' ? 0 : require('../services/partnerMoney').coverShare(booking),
       });
     }
   } catch (err) {
@@ -105,7 +105,7 @@ async function processScheduledNotifications() {
         const payload = {
           title:   sn.title,
           body:    sn.body,
-          data:    { screen: sn.screen || 'Home' },
+          data:    { screen: sn.screen || 'Home', ...(sn.url && { url: sn.url }) },
           channel: sn.channel || 'default',
           ...(sn.imageUrl && { imageUrl: sn.imageUrl }),
         };
@@ -206,7 +206,7 @@ async function runAbandonedBookingReminder() {
 
     for (const b of bookings) {
       await Notif.abandonedBookingReminder(b.user, {
-        serviceName: b.service && b.service.name ? b.service.name : 'your service',
+        serviceName: b.service && b.service.name ? b.service.name : 'your treatment',
       }).catch(() => {});
     }
   } catch (err) {

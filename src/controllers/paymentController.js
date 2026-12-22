@@ -7,6 +7,7 @@ const ApiError = require('../utils/ApiError');
 const ApiResponse = require('../utils/ApiResponse');
 const asyncHandler = require('../utils/asyncHandler');
 const { Notif } = require('../services/notifications');
+const { releaseStock } = require('../services/orderStock');
 
 /**
  * Razorpay integration.
@@ -214,12 +215,7 @@ const markRazorpayFailed = asyncHandler(async (req, res) => {
   // it reserved. The bag was not emptied for it, so the customer can try again.
   // If the payment still goes through later, verification brings it back.
   if (order.status === 'pending') {
-    for (const line of order.items) {
-      await Product.updateOne(
-        { _id: line.product, trackInventory: true },
-        { $inc: { stock: line.quantity, totalSold: -line.quantity } }
-      );
-    }
+    await releaseStock(order);
     order.status       = 'cancelled';
     order.cancelReason = 'Payment not completed';
     order.cancelledAt  = new Date();

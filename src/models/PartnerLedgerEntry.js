@@ -13,10 +13,11 @@
  *   deposit_refund- deposit returned (deposit bucket)
  *   adjustment    ± a correction by finance, with a reason
  *   reversal      ± undoes an earlier row (e.g. refund after the job)
+ *   cancel_fee    - fee for cancelling a booking after setting off
  */
 const mongoose = require('mongoose');
 
-const TYPES = ['earning', 'cash_dues', 'payout', 'payout_cancel', 'dues_payment', 'deposit', 'deposit_refund', 'adjustment', 'reversal'];
+const TYPES = ['earning', 'cash_dues', 'payout', 'payout_cancel', 'dues_payment', 'deposit', 'deposit_refund', 'adjustment', 'reversal', 'cancel_fee'];
 const DEPOSIT_TYPES = new Set(['deposit', 'deposit_refund']);
 
 const PartnerLedgerEntrySchema = new mongoose.Schema({
