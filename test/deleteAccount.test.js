@@ -65,6 +65,20 @@ test('two customers can delete their accounts one after another', { skip: !MONGO
   const again = await del(b);
   assert.equal(again.status, 401);
 
+  // A partner can only leave once no customer is waiting for them.
+  const Provider = require('../src/models/Provider');
+  const Booking = require('../src/models/Booking');
+  const c = await make(3);
+  const p = (await Provider.collection.insertOne({ user: c._id, status: 'active', isAvailable: true })).insertedId;
+  const job = (await Booking.collection.insertOne({ provider: p, status: 'confirmed' })).insertedId;
+  assert.equal((await del(c)).status, 409);
+  assert.equal((await User.findById(c._id).lean()).isDeleted === true, false);
+  await Booking.collection.updateOne({ _id: job }, { $set: { status: 'completed' } });
+  assert.equal((await del(c)).status, 200);
+  const gone = await Provider.collection.findOne({ _id: p });
+  assert.equal(gone.isAvailable, false);
+  assert.equal(gone.status, 'suspended');
+
   // The same phone can register again as a new customer.
   await User.create({ firstName: 'New', email: 'new@example.test', phone: '+919876543220', role: 'user', password: 'Password123!' });
 });

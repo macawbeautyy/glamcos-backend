@@ -1001,7 +1001,18 @@ const resetPassword = asyncHandler(async (req, res) => {
 // ── Delete Account ────────────────────────────────────────────────────────────
 const deleteAccount = asyncHandler(async (req, res) => {
   const userId = req.user._id || req.user.id;
-  const { reason } = req.body;
+  const { reason } = req.body || {};
+
+  // A partner with a customer waiting must finish or cancel first. After
+  // that they stop receiving bookings and their salon is no longer bookable.
+  const Provider = require('../models/Provider');
+  const partner = await Provider.findOne({ user: userId }).select('_id');
+  if (partner) {
+    const open = await require('../models/Booking').countDocuments({ provider: partner._id, status: { $in: ['confirmed', 'in-progress', 'reached'] } });
+    if (open) throw ApiError.conflict('Finish or cancel your current bookings before deleting your account.');
+    await Provider.updateOne({ _id: partner._id }, { $set: { isAvailable: false, status: 'suspended' } });
+  }
+  await require('../models/SalonPartner').updateMany({ userId }, { $set: { enableBooking: false } });
 
   // Soft-delete: anonymise PII, flag the account, and invalidate all tokens.
   // phone, username and firebaseUid have unique *sparse* indexes. Sparse
