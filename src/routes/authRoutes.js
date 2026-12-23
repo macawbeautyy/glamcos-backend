@@ -4,6 +4,7 @@ const router = express.Router();
 const {
   firebaseLogin,
   sendWhatsAppLoginOtp,
+  sendSmsLoginOtp,
   verifyWhatsAppLoginOtp,
   sendProfilePhoneOtp,
   verifyProfilePhoneOtp,
@@ -77,6 +78,7 @@ router.post('/firebase',       authLimiter, firebaseLogin);
 // check that people only read their own chats.
 router.post('/firebase-custom-token', protect, require('../controllers/firebaseTokenController').createCustomToken);
 router.post('/whatsapp/send-otp', authLimiter, sendWhatsAppLoginOtp);
+router.post('/sms/send-otp', authLimiter, sendSmsLoginOtp);
 router.post('/whatsapp/verify-otp', authLimiter, verifyWhatsAppLoginOtp);
 
 // ── Protected Routes ──────────────────────────────────────────────────────────

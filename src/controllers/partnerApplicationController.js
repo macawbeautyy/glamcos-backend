@@ -370,12 +370,13 @@ const getConfig = asyncHandler(async (_req, res) => {
 });
 
 const sendOtp = asyncHandler(async (req, res) => {
-  if (req.body.whatsappConsent !== true) {
+  const wanted = req.body.channel === 'sms' ? 'sms' : 'whatsapp';
+  if (wanted === 'whatsapp' && req.body.whatsappConsent !== true) {
     throw ApiError.badRequest('Please agree to receive a WhatsApp verification code.');
   }
   const phone = auth.normalizeE164Phone(req.body.phone);
-  await auth.createPhoneOtpChallenge(phone, 'partner');
-  return ApiResponse.success(res, { data: { sent: true }, message: 'A verification code has been sent to your WhatsApp.' });
+  const channel = await auth.createPhoneOtpChallenge(phone, 'partner', null, wanted);
+  return ApiResponse.success(res, { data: { sent: true, channel, smsAvailable: auth.smsAvailable(phone) }, message: auth.otpSentMessage(channel) });
 });
 
 const verifyOtp = asyncHandler(async (req, res) => {

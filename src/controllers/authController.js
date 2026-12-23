@@ -1,5 +1,6 @@
 const User = require('../models/User');
 const PhoneOtpChallenge = require('../models/PhoneOtpChallenge');
+const PhoneOtpSend = require('../models/PhoneOtpSend');
 const ApiError = require('../utils/ApiError');
 const ApiResponse = require('../utils/ApiResponse');
 const asyncHandler = require('../utils/asyncHandler');
@@ -7,11 +8,13 @@ const { sanitizeUser } = require('../utils/helpers');
 const config = require('../config/env');
 const crypto = require('crypto');
 const { sendWhatsAppOtp } = require('../services/whatsappNotify');
+const { isSmsOtpConfigured, canSmsOtp, sendSmsOtp } = require('../services/smsOtp');
 
 const escapeRegex = (value = '') => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const OTP_TTL_MS = 5 * 60 * 1000;
 const OTP_RESEND_DELAY_MS = 30 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
+const OTP_MAX_SENDS_PER_HOUR = 6;
 
 const normalizeE164Phone = (value) => {
   const phone = String(value || '').trim().replace(/[()\s-]/g, '');
@@ -30,12 +33,26 @@ const hashPhoneOtp = (key, otp) => crypto
   .update(`${key}:${otp}`)
   .digest('hex');
 
-async function createPhoneOtpChallenge(phone, purpose, userId = null) {
+/**
+ * Sends a new code and returns the channel it went out on. WhatsApp is the
+ * first choice (cheapest); if WhatsApp refuses, the code goes by SMS instead.
+ */
+async function createPhoneOtpChallenge(phone, purpose, userId = null, channel = 'whatsapp') {
+  const smsPossible = smsAvailable(phone);
+  if (channel === 'sms' && !smsPossible) {
+    // 501 tells the app that this server cannot send SMS at all.
+    if (!isSmsOtpConfigured()) throw new ApiError('SMS codes are not available right now. Try WhatsApp instead.', 501);
+    throw ApiError.badRequest('SMS codes work with Indian mobile numbers only. Try WhatsApp instead.');
+  }
   const key = otpChallengeKey(phone, purpose, userId);
   const now = new Date();
   const previous = await PhoneOtpChallenge.findOne({ key });
-  if (previous && now.getTime() - previous.lastSentAt.getTime() < OTP_RESEND_DELAY_MS) {
+  // Changing from WhatsApp to SMS (or back) does not have to wait.
+  if (previous && (previous.channel || 'whatsapp') === channel && now.getTime() - previous.lastSentAt.getTime() < OTP_RESEND_DELAY_MS) {
     throw ApiError.tooMany('Please wait before requesting another code.');
+  }
+  if (await PhoneOtpSend.countDocuments({ phone, at: { $gt: new Date(now.getTime() - 3600000) } }) >= OTP_MAX_SENDS_PER_HOUR) {
+    throw ApiError.tooMany('Too many codes were sent to this number. Please try again in an hour.');
   }
 
   const otp = crypto.randomInt(100000, 1000000).toString();
@@ -46,19 +63,38 @@ async function createPhoneOtpChallenge(phone, purpose, userId = null) {
       phone,
       otpHash: hashPhoneOtp(key, otp),
       attempts: 0,
+      channel,
       lastSentAt: now,
       expiresAt: new Date(now.getTime() + OTP_TTL_MS),
     },
     { upsert: true, new: true, setDefaultsOnInsert: true },
   );
 
+  let sentOn = channel;
   try {
-    await sendWhatsAppOtp(phone, otp);
+    if (channel === 'sms') {
+      await sendSmsOtp(phone, otp);
+    } else {
+      await sendWhatsAppOtp(phone, otp).catch(async (whatsAppError) => {
+        if (!smsPossible) throw whatsAppError;
+        await sendSmsOtp(phone, otp);
+        sentOn = 'sms';
+        await PhoneOtpChallenge.updateOne({ key }, { channel: 'sms' });
+      });
+    }
   } catch (sendError) {
     await PhoneOtpChallenge.deleteOne({ key });
-    throw new ApiError(sendError.message || 'WhatsApp could not send a verification code.', 503);
+    throw new ApiError(sendError.message || 'The verification code could not be sent.', 503);
   }
+  await PhoneOtpSend.create({ phone, at: now });
+  return sentOn;
 }
+
+// Tells the apps whether to offer "Send by SMS".
+const smsAvailable = (phone) => isSmsOtpConfigured() && canSmsOtp(phone);
+const otpSentMessage = (channel) => (channel === 'sms'
+  ? 'A verification code has been sent by SMS.'
+  : 'A verification code has been sent to your WhatsApp.');
 
 async function consumePhoneOtpChallenge(phone, otpValue, purpose, userId = null) {
   const otp = String(otpValue || '').trim();
@@ -299,11 +335,15 @@ const sendWhatsAppLoginOtp = asyncHandler(async (req, res) => {
     throw ApiError.badRequest('Please agree to receive a WhatsApp verification code.');
   }
   const phone = normalizeE164Phone(req.body.phone);
-  await createPhoneOtpChallenge(phone, 'login');
-  return ApiResponse.success(res, {
-    data: { sent: true },
-    message: 'A verification code has been sent to your WhatsApp.',
-  });
+  const channel = await createPhoneOtpChallenge(phone, 'login');
+  return ApiResponse.success(res, { data: { sent: true, channel, smsAvailable: smsAvailable(phone) }, message: otpSentMessage(channel) });
+});
+
+// The code is checked by the same verify route as a WhatsApp code.
+const sendSmsLoginOtp = asyncHandler(async (req, res) => {
+  const phone = normalizeE164Phone(req.body.phone);
+  const channel = await createPhoneOtpChallenge(phone, 'login', null, 'sms');
+  return ApiResponse.success(res, { data: { sent: true, channel, smsAvailable: smsAvailable(phone) }, message: otpSentMessage(channel) });
 });
 
 const verifyWhatsAppLoginOtp = asyncHandler(async (req, res) => {
@@ -1135,6 +1175,9 @@ module.exports = {
   login,
   firebaseLogin,
   sendWhatsAppLoginOtp,
+  sendSmsLoginOtp,
+  otpSentMessage,
+  smsAvailable,
   verifyWhatsAppLoginOtp,
   sendProfilePhoneOtp,
   verifyProfilePhoneOtp,

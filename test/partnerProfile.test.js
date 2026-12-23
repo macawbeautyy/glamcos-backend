@@ -105,4 +105,5 @@ test('partner profile, day and stars', { skip: !MONGO && 'set PARTNER_TEST_MONGO
   r = await call('GET', '/providers/me', partnerT);
   assert.equal(r.body.data.rating, 4.5);
   assert.equal(r.body.data.totalReviews, 2);
+  assert.equal(r.body.data.reviewCount, 2); // Partner App 1.0.x
 });

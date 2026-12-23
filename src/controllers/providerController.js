@@ -177,7 +177,8 @@ const getMyProviderProfile = asyncHandler(async (req, res) => {
     Booking.countDocuments({ provider: provider._id, status: { $ne: 'cancelled' } }),
     Booking.countDocuments({ provider: provider._id, status: 'completed' }),
   ]);
-  return ApiResponse.success(res, { data: { ...provider.toObject(), totalBookings, completedCount }, message: 'Provider profile' });
+  // Partner App 1.0.x reads the number of reviews as reviewCount.
+  return ApiResponse.success(res, { data: { ...provider.toObject(), reviewCount: provider.totalReviews || 0, totalBookings, completedCount }, message: 'Provider profile' });
 });
 
 // ── Provider: Edit the public profile ────────────────────────────────────────

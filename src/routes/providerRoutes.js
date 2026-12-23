@@ -29,6 +29,7 @@ const {
   deletePortfolioImage,
 } = require('../controllers/providerController');
 
+const { updateFCMToken } = require('../controllers/authController');
 const { protect, authorize, requireProvider } = require('../middleware/auth');
 
 // Multer for portfolio image uploads (memory storage, max 5 MB)
@@ -51,6 +52,8 @@ router.put('/me',                  protect, requireProvider, updateMyProviderPro
 router.put('/availability',        protect, requireProvider, updateAvailability);
 router.put('/working-hours',       protect, requireProvider, updateWorkingHours);
 router.put('/location',            protect, requireProvider, updateProviderLocation);
+// Partner App 1.0.1 registers its phone for alerts here; newer ones use /auth/fcm-token.
+router.post('/push-token',         protect, updateFCMToken);
 router.put('/services',            protect, requireProvider, updateServicesOffered);
 router.get('/dashboard',           protect, requireProvider, getProviderDashboard);
 router.get('/earnings',            protect, requireProvider, getProviderEarnings);
